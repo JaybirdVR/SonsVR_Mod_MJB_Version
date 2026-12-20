@@ -2,6 +2,7 @@
 using System;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.HighDefinition;
 using UnityEngine.XR;
 using Valve.VR;
 using static SonsVRMod.SonsVRMod;
@@ -81,14 +82,21 @@ namespace SonsVRMod
         public static int defaultCullingMask = -1; // -1 = everything
 
         private bool _loadingBlackoutActive;
-        private int _leftMaskBeforeBlackout;
-        private CameraClearFlags _leftClearFlagsBeforeBlackout;
-        private Color _leftBackgroundBeforeBlackout;
-        private bool _leftOcclusionBeforeBlackout;
-        private int _rightMaskBeforeBlackout;
-        private CameraClearFlags _rightClearFlagsBeforeBlackout;
-        private Color _rightBackgroundBeforeBlackout;
-        private bool _rightOcclusionBeforeBlackout;
+        private bool _loadingBlackoutReleasePending;
+        public bool IsLoadingBlackoutActive => _loadingBlackoutActive;
+        private bool _authoredFadeBlackoutActive;
+        private RenderTexture _loadingBlackTexture;
+        private RenderTexture _loadingProbeRenderTexture;
+        private Texture2D _loadingProbeTexture;
+        private int _loadingReadyFrameCount;
+        private int _loadingProbeLogCountdown;
+        private int _loadingProbeFrameCountdown;
+        private bool _loadingProbeSampleValid;
+        private bool _loadingProbeSceneReady;
+        private int _loadingProbeMeanLuminance;
+        private float _loadingProbeDarkPixelRatio;
+        private const int LoadingProbeSize = 16;
+        private const int LoadingReadyFramesRequired = 2;
 
         /// <summary>
         /// Current render resolution (width/height) based on SteamVR’s recommended eye texture size.
@@ -180,6 +188,7 @@ namespace SonsVRMod
 
             // Allocate render textures at recommended resolution
             UpdateResolution();
+            EnsureLoadingTextures();
 
             // Initialize the OpenVR submission pass
             stereoRenderPass = new StereoRenderPass(this);
@@ -197,69 +206,194 @@ namespace SonsVRMod
         }
 
         /// <summary>
+        /// Mirrors HDRP camera policy from the authored desktop camera onto
+        /// both manually rendered VR eyes. HDRP volumes and custom post
+        /// processes are evaluated from HDAdditionalCameraData rather than the
+        /// plain Camera component, so omitting this data drops effects such as
+        /// the opening fade-to-black and ocean underwater presentation.
+        /// </summary>
+        public void SyncHdrpCameraData(Camera sourceCamera)
+        {
+            if (sourceCamera == null || LeftCam == null || RightCam == null)
+                return;
+
+            HDAdditionalCameraData sourceData =
+                sourceCamera.GetComponent<HDAdditionalCameraData>();
+            if (sourceData == null)
+                return;
+
+            HDAdditionalCameraData leftData =
+                LeftCam.gameObject.GetOrAddComponent<HDAdditionalCameraData>();
+            HDAdditionalCameraData rightData =
+                RightCam.gameObject.GetOrAddComponent<HDAdditionalCameraData>();
+
+            sourceData.CopyTo(leftData);
+            sourceData.CopyTo(rightData);
+            leftData.enabled = sourceData.enabled;
+            rightData.enabled = sourceData.enabled;
+
+            MelonLogger.Msg(
+                $"[StereoRender] Mirrored HDRP camera data from " +
+                $"'{sourceCamera.name}' to both VR eyes.");
+        }
+
+        /// <summary>
         /// Submits an explicit black frame while the game is between valid
         /// camera-owning scenes. This prevents the eye cameras from exposing
         /// unfinished world geometry while the desktop loading overlay is up.
         /// </summary>
         public void SetLoadingBlackout(bool active)
         {
-            if (_loadingBlackoutActive == active || LeftCam == null || RightCam == null)
+            if (LeftRT == null || RightRT == null)
                 return;
 
             if (active)
             {
-                _leftMaskBeforeBlackout = LeftCam.cullingMask;
-                _leftClearFlagsBeforeBlackout = LeftCam.clearFlags;
-                _leftBackgroundBeforeBlackout = LeftCam.backgroundColor;
-                _leftOcclusionBeforeBlackout = LeftCam.useOcclusionCulling;
-                _rightMaskBeforeBlackout = RightCam.cullingMask;
-                _rightClearFlagsBeforeBlackout = RightCam.clearFlags;
-                _rightBackgroundBeforeBlackout = RightCam.backgroundColor;
-                _rightOcclusionBeforeBlackout = RightCam.useOcclusionCulling;
+                _loadingBlackoutReleasePending = false;
+                _loadingReadyFrameCount = 0;
+                if (_loadingBlackoutActive)
+                    return;
 
-                ApplyBlackout(LeftCam);
-                ApplyBlackout(RightCam);
+                _loadingProbeSampleValid = false;
+                _loadingProbeFrameCountdown = 0;
+                EnsureLoadingTextures();
+                _loadingBlackoutActive = true;
                 MelonLogger.Msg("[StereoRender] VR loading blackout enabled.");
             }
             else
             {
-                RestoreAfterBlackout(
-                    LeftCam,
-                    _leftMaskBeforeBlackout,
-                    _leftClearFlagsBeforeBlackout,
-                    _leftBackgroundBeforeBlackout,
-                    _leftOcclusionBeforeBlackout);
-                RestoreAfterBlackout(
-                    RightCam,
-                    _rightMaskBeforeBlackout,
-                    _rightClearFlagsBeforeBlackout,
-                    _rightBackgroundBeforeBlackout,
-                    _rightOcclusionBeforeBlackout);
+                if (!_loadingBlackoutActive)
+                    return;
+
+                _loadingBlackoutReleasePending = false;
+                _loadingReadyFrameCount = 0;
+                _loadingBlackoutActive = false;
                 MelonLogger.Msg("[StereoRender] VR loading blackout disabled.");
             }
-
-            _loadingBlackoutActive = active;
         }
 
-        private static void ApplyBlackout(Camera camera)
+        public void SetAuthoredFadeBlackout(bool active)
         {
-            camera.cullingMask = 0;
-            camera.clearFlags = CameraClearFlags.SolidColor;
-            camera.backgroundColor = Color.black;
-            camera.useOcclusionCulling = false;
+            if (_authoredFadeBlackoutActive == active)
+                return;
+
+            EnsureLoadingTextures();
+            _authoredFadeBlackoutActive = active;
         }
 
-        private static void RestoreAfterBlackout(
-            Camera camera,
-            int cullingMask,
-            CameraClearFlags clearFlags,
-            Color backgroundColor,
-            bool useOcclusionCulling)
+        /// <summary>
+        /// Begins probing the hidden eye texture while the compositor continues
+        /// receiving a separate black texture. Release occurs only after the
+        /// eye image contains real scene contrast rather than the uniform
+        /// loading output.
+        /// </summary>
+        public void ReleaseLoadingBlackoutAfterNextRenderedFrame()
         {
-            camera.cullingMask = cullingMask;
-            camera.clearFlags = clearFlags;
-            camera.backgroundColor = backgroundColor;
-            camera.useOcclusionCulling = useOcclusionCulling;
+            if (!_loadingBlackoutActive ||
+                _loadingBlackoutReleasePending)
+            {
+                return;
+            }
+
+            _loadingBlackoutReleasePending = true;
+            _loadingReadyFrameCount = 0;
+            _loadingProbeLogCountdown = 0;
+            _loadingProbeSampleValid = false;
+            _loadingProbeFrameCountdown = 0;
+            MelonLogger.Msg(
+                "[StereoRender] VR loading blackout content probe armed after camera adoption.");
+        }
+
+        private void EnsureLoadingTextures()
+        {
+            if (_loadingBlackTexture == null)
+            {
+                _loadingBlackTexture = new RenderTexture(4, 4, 0, RenderTextureFormat.ARGB32);
+                _loadingBlackTexture.Create();
+                RenderTexture previous = RenderTexture.active;
+                RenderTexture.active = _loadingBlackTexture;
+                GL.Clear(true, true, Color.black);
+                RenderTexture.active = previous;
+            }
+
+            if (_loadingProbeRenderTexture == null)
+            {
+                _loadingProbeRenderTexture = new RenderTexture(
+                    LoadingProbeSize,
+                    LoadingProbeSize,
+                    0,
+                    RenderTextureFormat.ARGB32);
+                _loadingProbeRenderTexture.filterMode = FilterMode.Bilinear;
+                _loadingProbeRenderTexture.Create();
+            }
+
+            if (_loadingProbeTexture == null)
+            {
+                _loadingProbeTexture = new Texture2D(
+                    LoadingProbeSize,
+                    LoadingProbeSize,
+                    TextureFormat.RGBA32,
+                    false);
+            }
+        }
+
+        private void UpdateLoadingEyeProbe()
+        {
+            if (_loadingProbeFrameCountdown-- > 0)
+                return;
+
+            _loadingProbeFrameCountdown = 2;
+            EnsureLoadingTextures();
+            if (LeftRT == null || _loadingProbeRenderTexture == null || _loadingProbeTexture == null)
+                return;
+
+            RenderTexture previous = RenderTexture.active;
+            Graphics.Blit(LeftRT, _loadingProbeRenderTexture);
+            RenderTexture.active = _loadingProbeRenderTexture;
+            _loadingProbeTexture.ReadPixels(
+                new Rect(0, 0, LoadingProbeSize, LoadingProbeSize),
+                0,
+                0,
+                false);
+            _loadingProbeTexture.Apply(false, false);
+            RenderTexture.active = previous;
+
+            var pixels = _loadingProbeTexture.GetPixels32();
+            int minLuminance = 255;
+            int maxLuminance = 0;
+            int totalLuminance = 0;
+            int darkPixelCount = 0;
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                Color32 pixel = pixels[i];
+                int luminance =
+                    (pixel.r * 54 + pixel.g * 183 + pixel.b * 19) >> 8;
+                minLuminance = Mathf.Min(minLuminance, luminance);
+                maxLuminance = Mathf.Max(maxLuminance, luminance);
+                totalLuminance += luminance;
+                if (luminance <= 64)
+                    darkPixelCount++;
+            }
+
+            int luminanceRange = maxLuminance - minLuminance;
+            _loadingProbeMeanLuminance = pixels.Length > 0
+                ? totalLuminance / pixels.Length
+                : 0;
+            _loadingProbeDarkPixelRatio = pixels.Length > 0
+                ? (float)darkPixelCount / pixels.Length
+                : 1f;
+            _loadingProbeSceneReady =
+                luminanceRange >= 48 && minLuminance <= 112;
+            _loadingProbeSampleValid = true;
+            if (_loadingProbeLogCountdown-- <= 0)
+            {
+                _loadingProbeLogCountdown = 30;
+                MelonLogger.Msg(
+                    $"[StereoRender] Loading eye probe min={minLuminance}, " +
+                    $"max={maxLuminance}, mean={_loadingProbeMeanLuminance}, " +
+                    $"range={luminanceRange}, dark={_loadingProbeDarkPixelRatio:F2}, " +
+                    $"ready={_loadingProbeSceneReady}.");
+            }
         }
 
         /// <summary>
@@ -310,6 +444,9 @@ namespace SonsVRMod
         /// </summary>
         public void OnDestroy()
         {
+            if (_loadingBlackTexture != null) Destroy(_loadingBlackTexture);
+            if (_loadingProbeRenderTexture != null) Destroy(_loadingProbeRenderTexture);
+            if (_loadingProbeTexture != null) Destroy(_loadingProbeTexture);
             Instance = null;
         }
 
@@ -388,17 +525,38 @@ namespace SonsVRMod
                 if (!stereoRender.enabled)
                     return;
 
-                // Wrap Unity render texture handles into OpenVR-compatible Texture_t structs
+                stereoRender.EnsureLoadingTextures();
+                if (stereoRender._loadingBlackoutActive)
+                    stereoRender.UpdateLoadingEyeProbe();
+
+                bool loadingPresentationVisible =
+                    stereoRender._loadingBlackoutActive &&
+                    VRPlayer.Instance != null &&
+                    VRPlayer.Instance.IsTitleLoadingPresentationVisible;
+                bool submitDedicatedBlack =
+                    stereoRender._authoredFadeBlackoutActive ||
+                    (stereoRender._loadingBlackoutActive &&
+                     !loadingPresentationVisible);
+                RenderTexture leftSource = submitDedicatedBlack
+                    ? stereoRender._loadingBlackTexture
+                    : stereoRender.LeftRT;
+                RenderTexture rightSource = submitDedicatedBlack
+                    ? stereoRender._loadingBlackTexture
+                    : stereoRender.RightRT;
+
+                // Preserve the existing mirrored Sons loading presentation.
+                // Once that panel turns off, submit dedicated black without
+                // changing the hidden eye cameras used by the readiness probe.
                 var leftTex = new Texture_t
                 {
-                    handle = stereoRender.LeftRT.GetNativeTexturePtr(),
+                    handle = leftSource.GetNativeTexturePtr(),
                     eType = SteamVR.instance.textureType,
                     eColorSpace = EColorSpace.Auto
                 };
 
                 var rightTex = new Texture_t
                 {
-                    handle = stereoRender.RightRT.GetNativeTexturePtr(),
+                    handle = rightSource.GetNativeTexturePtr(),
                     eType = SteamVR.instance.textureType,
                     eColorSpace = EColorSpace.Auto
                 };
@@ -415,6 +573,42 @@ namespace SonsVRMod
                 // Submit frames to compositor
                 EVRCompositorError errorL = OpenVR.Compositor.Submit(EVREye.Eye_Left, ref leftTex, ref textureBounds, EVRSubmitFlags.Submit_Default);
                 EVRCompositorError errorR = OpenVR.Compositor.Submit(EVREye.Eye_Right, ref rightTex, ref textureBounds, EVRSubmitFlags.Submit_Default);
+
+                bool submittedBothEyes =
+                    errorL == EVRCompositorError.None &&
+                    errorR == EVRCompositorError.None;
+                if (submittedBothEyes)
+                {
+                    VRPlayer.Instance?
+                        .NotifyRenderedFrameForAuthoredReferenceReset();
+                }
+                if (submittedBothEyes && stereoRender._loadingBlackoutActive)
+                {
+                    if (!loadingPresentationVisible &&
+                        stereoRender._loadingBlackoutReleasePending &&
+                        stereoRender._loadingProbeSampleValid &&
+                        stereoRender._loadingProbeSceneReady)
+                    {
+                        stereoRender._loadingReadyFrameCount++;
+                    }
+                    else
+                    {
+                        stereoRender._loadingReadyFrameCount = 0;
+                    }
+
+                    if (stereoRender._loadingReadyFrameCount >=
+                        LoadingReadyFramesRequired)
+                    {
+                        // This Execute submitted black. The next Execute will
+                        // submit the already-rendered, content-verified eye frame.
+                        stereoRender._loadingBlackoutReleasePending = false;
+                        stereoRender._loadingBlackoutActive = false;
+                        VRPlayer.Instance?
+                            .ResetAuthoredCinematicReferenceAtVisibleHandoff();
+                        MelonLogger.Msg(
+                            "[StereoRender] VR loading blackout disabled after verified scene content.");
+                    }
+                }
 
                 // Optional: log errors during development
                 // if (errorL != EVRCompositorError.None) MelonLogger.Warning($"Left eye submit error: {errorL}");

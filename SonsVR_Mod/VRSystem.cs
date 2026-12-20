@@ -113,8 +113,6 @@ namespace SonsVRMod
                     var activeCam = sceneAndCam.camera;
                     if (activeCam != null)
                     {
-                        SetLoadingBlackout(false);
-
                         // Detect scene or camera change
                         if (sceneName != UsedSceneName || UsedCamera == null || activeCam != UsedCamera)
                         {
@@ -140,6 +138,12 @@ namespace SonsVRMod
                                 VRPlayer.Instance.SetSceneAndCamera(sceneAndCam);
                             }
                         }
+
+                        // Camera discovery is not the same as a frame being ready
+                        // for the headset. Keep the existing black frame submitted
+                        // through camera adoption, then let StereoRender release it
+                        // only after a complete render/submit cycle.
+                        RequestLoadingBlackoutRelease();
                     }
                     else
                     {
@@ -163,6 +167,15 @@ namespace SonsVRMod
         {
             if (VRPlayer.Instance?.StereoRender != null)
                 VRPlayer.Instance.StereoRender.SetLoadingBlackout(active);
+        }
+
+        private void RequestLoadingBlackoutRelease()
+        {
+            if (VRPlayer.Instance?.StereoRender != null)
+            {
+                VRPlayer.Instance.StereoRender
+                    .ReleaseLoadingBlackoutAfterNextRenderedFrame();
+            }
         }
 
         /// <summary>

@@ -10,3 +10,9 @@
 .vs/
 *.user
 *.suo
+
+# Local research tool state
+.cptr
+
+# Decompiled game code and class dumps: local research only, never publish
+Research/TheForest/

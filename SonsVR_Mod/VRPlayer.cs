@@ -27,6 +27,9 @@ using NativeVRPlayerControl = Il2CppTheForest.VR.VRPlayerControl;
 using NativeCutsceneManager = Il2CppSons.Cutscenes.CutsceneManager;
 using NativeIntroLaptopController = Il2CppSons.Cutscenes.IntroLaptopController;
 using NativeCutsceneTrigger = Il2Cpp.CutsceneTrigger;
+using NativePauseMenu = Il2CppSons.Gui.PauseMenu;
+using NativeFadeToBlack = Il2CppAssemblies.Sons.Cinematics.FadeToBlack;
+using NativeSimpleUnderwaterController = Il2Cpp.SimpleUnderwaterController;
 
 namespace SonsVRMod
 {
@@ -192,6 +195,34 @@ namespace SonsVRMod
         private GameObject _FakeGround;
         private Canvas _screenSpaceCanvas;
         private ScreenCanvasState _screenCanvasOriginalState;
+        private Canvas _openingSubtitleCanvas;
+        private Transform _openingSubtitleTransform;
+        private Transform _openingSubtitleOriginalParent;
+        private Vector3 _openingSubtitleOriginalLocalPosition;
+        private Quaternion _openingSubtitleOriginalLocalRotation;
+        private Vector3 _openingSubtitleOriginalLocalScale;
+        private Vector2 _openingSubtitleOriginalAnchorMin;
+        private Vector2 _openingSubtitleOriginalAnchorMax;
+        private Vector2 _openingSubtitleOriginalAnchoredPosition;
+        private Vector2 _openingSubtitleOriginalSizeDelta;
+        private Vector2 _openingSubtitleOriginalPivot;
+        private bool _openingSequenceCompleted;
+        private float _nextAuthoredFadeScanTime;
+        private NativeFadeToBlack[] _authoredFadeControllers = new NativeFadeToBlack[0];
+        private bool _authoredFadeBlackoutLatched;
+        private bool _authoredFadeAwaitingPostBranchClear;
+        private float _nextUnderwaterControllerScanTime;
+        private readonly System.Collections.Generic.List<UnderwaterPassTargetState>
+            _underwaterPassTargetStates = new();
+        private NativePauseMenu _nativePauseMenu;
+        private Canvas _nativePauseCanvas;
+        private Canvas _nativePauseWorldCanvas;
+        private Transform _nativePauseOriginalParent;
+        private Vector3 _nativePauseOriginalLocalPosition;
+        private Quaternion _nativePauseOriginalLocalRotation;
+        private Vector3 _nativePauseOriginalLocalScale;
+        private bool _nativePauseCanvasConverted;
+        private float _nextNativePauseCanvasScanTime;
         private Canvas[] _vrCanvases = new Canvas[0];
         private float _nextCanvasScanTime = 0f;
         private bool canUpdate = false;
@@ -230,6 +261,8 @@ namespace SonsVRMod
         private bool _rightInventoryEyeUseOcclusionCulling;
         private Quaternion _lastSourceCameraRotation;
         private bool _sourceCameraRotationInitialized = false;
+        private bool _authoredReferenceResetPending;
+        private int _authoredReferenceResetFramesRemaining;
         private bool _cutscenePlaying;
         private bool _interactiveGameplayCamera;
         private bool _cameraOwnershipStateInitialized;
@@ -261,9 +294,11 @@ namespace SonsVRMod
         private const float TitleViewYawOffset = 45f;
         private RenderTexture _titleUiTexture;
         private GameObject _titleUiPanel;
+        private GameObject _titleUiBackdrop;
         private Renderer _titleUiPanelRenderer;
         private Collider _titleUiPanelCollider;
         private Material _titleUiPanelMaterial;
+        private Material _titleUiBackdropMaterial;
         private GameObject _titleUiLaser;
         private LineRenderer _titleUiLaserRenderer;
         private Material _titleUiLaserMaterial;
@@ -288,12 +323,24 @@ namespace SonsVRMod
         {
             public RenderMode RenderMode;
             public Camera WorldCamera;
+            public bool Enabled;
+            public bool OverrideSorting;
+            public int SortingOrder;
             public Transform Parent;
             public Vector3 LocalPosition;
             public Quaternion LocalRotation;
             public Vector3 LocalScale;
+            public bool HasRectTransform;
+            public Vector2 AnchorMin;
+            public Vector2 AnchorMax;
+            public Vector2 AnchoredPosition;
+            public Vector2 SizeDelta;
+            public Vector2 Pivot;
             public bool HasScaler;
             public bool ScalerEnabled;
+            public bool HadGraphicRaycaster;
+            public GameObject[] LayerObjects;
+            public int[] Layers;
         }
         
         
@@ -384,10 +431,18 @@ namespace SonsVRMod
                 return;
             }
 
+            // Underwater custom passes are authored for one source camera.
+            // Restore that targeting before ownership changes so opening the
+            // passes to the VR eyes cannot leak into the next authored shot.
+            RestoreUnderwaterCustomPassTargets();
+            _nextUnderwaterControllerScanTime = 0f;
+
+            bool preserveAuthoredCameraReference =
+                _sourceCameraRotationInitialized &&
+                IsAuthoredCinematicCamera();
             canUpdate = false;
             UsedSceneName = activeSceneAndCam.scene.name;
             UsedCamera = activeSceneAndCam.camera;
-            _sourceCameraRotationInitialized = false;
             if (UsedCamera != null)
             {
                 MelonLogger.Msg(
@@ -397,6 +452,7 @@ namespace SonsVRMod
                     $"position={UsedCamera.transform.position} " +
                     $"rotation={UsedCamera.transform.rotation} " +
                     $"depth={UsedCamera.depth}.");
+                StereoRender?.SyncHdrpCameraData(UsedCamera);
                 UsedCamera.targetTexture = null;
                 //UsedCamera.pixelRect = new Rect(0, 0, 1080, 720); // Optional: small preview
 
@@ -426,18 +482,35 @@ namespace SonsVRMod
 
                 UpdateCameraOwnershipState();
 
-                if (IsInteractiveGameplayCamera() &&
-                    Body != null && StereoRender?.Head != null)
+                bool preservedAuthoredCameraReference =
+                    preserveAuthoredCameraReference &&
+                    IsAuthoredCinematicCamera();
+                if (!preservedAuthoredCameraReference)
                 {
-                    Vector3 gameplayForward = LocalPlayer != null
-                        ? LocalPlayer.transform.forward
-                        : UsedCamera.transform.forward;
-                    Quaternion gameplayYaw = GetLevelYawRotation(gameplayForward);
-                    Quaternion headLocalYaw =
-                        GetLevelYawRotation(StereoRender.Head.localRotation * Vector3.forward);
-                    Body.rotation = gameplayYaw * Quaternion.Inverse(headLocalYaw);
                     _sourceCameraRotationInitialized = false;
+                    _authoredReferenceResetPending = false;
                 }
+                else if (UsedCamera.name.Equals("MainCameraFP"))
+                {
+                    // MainCameraFP is adopted well before the actual boot
+                    // boundary. Resetting on camera adoption caused a visible
+                    // pre-boot regression, so preserve the passing reference
+                    // and let the real gameplay handoff perform its existing
+                    // level alignment.
+                    _authoredReferenceResetPending = false;
+                    _authoredReferenceResetFramesRemaining = 0;
+                    MelonLogger.Msg(
+                        "[VR Camera] Preserved authored reference through " +
+                        "early MainCameraFP adoption without resetting.");
+                }
+                else
+                {
+                    QueueAuthoredReferenceResetAfterRenderedFrame(
+                        "authored camera transition");
+                }
+
+                if (IsInteractiveGameplayCamera())
+                    AlignBodyToInteractiveGameplayCamera();
 
                 canUpdate = true;
             }
@@ -479,11 +552,24 @@ namespace SonsVRMod
             UpdateIntroLaptopInteraction();
 
             bool isTitleScene = IsTitleScene();
-            // The title screen is mirrored from the desktop framebuffer, but
-            // pause/options UI is ScreenSpaceOverlay and is omitted by
-            // ScreenCapture. Convert the actual pause canvas to world-space.
+            bool isPauseUiActive = IsPauseUiActive();
+            if (isTitleScene)
+            {
+                _openingSequenceCompleted = false;
+                SetAuthoredFadeBlackoutLatched(false);
+                RestoreUnderwaterCustomPassTargets();
+            }
+            else if (_interactiveGameplayCamera)
+            {
+                _openingSequenceCompleted = true;
+                RestoreUnderwaterCustomPassTargets();
+            }
+
             SetTitleUiVisible(isTitleScene);
+            UpdateNativePauseCanvas(isPauseUiActive);
             SetInGameMenuVisible(!isTitleScene && _inGameMenuOpen);
+            UpdateAuthoredFadeBlackout();
+            UpdateUnderwaterCustomPassesForVr();
 
             if (InventoryCamIsActive != _lastInventoriCameraIsActive)
             {
@@ -494,7 +580,19 @@ namespace SonsVRMod
                 _lastInventoriCameraIsActive = InventoryCamIsActive;
             }
 
-            if (!isTitleScene)
+            // The native pause path owns the shared ScreenSpaceCanvas while
+            // paused. Do not let the normal HUD positioning pass overwrite
+            // the pause panel's explicit level, eye-height pose.
+            bool openingSequenceUi =
+                !isTitleScene &&
+                !isPauseUiActive &&
+                !_openingSequenceCompleted &&
+                !InventoryCamIsActive;
+            UpdateOpeningSubtitleCanvas(openingSequenceUi);
+
+            if (!isTitleScene &&
+                !isPauseUiActive &&
+                (_openingSequenceCompleted || InventoryCamIsActive))
             {
                 if (_screenSpaceCanvas == null)
                     FindInventoryCanvas();
@@ -564,10 +662,23 @@ namespace SonsVRMod
                     bool isGameplayCamera = IsInteractiveGameplayCamera();
                     if (!isGameplayCamera && Body != null && StereoRender?.Head != null)
                     {
-                        Quaternion currentSourceRotation =
-                            IsAuthoredCinematicCamera()
-                                ? UsedCamera.transform.rotation
-                                : GetComfortCameraRotation(UsedCamera.transform.forward);
+                        Quaternion currentSourceRotation;
+                        if (IsAuthoredCinematicCamera())
+                        {
+                            currentSourceRotation = UsedCamera.transform.rotation;
+                        }
+                        else if (IsPostBootScriptedOpening())
+                        {
+                            currentSourceRotation =
+                                GetPostBootScriptedOpeningRotation(
+                                    UsedCamera.transform.forward);
+                        }
+                        else
+                        {
+                            currentSourceRotation =
+                                GetComfortCameraRotation(
+                                    UsedCamera.transform.forward);
+                        }
                         if (!_sourceCameraRotationInitialized)
                         {
                             Body.rotation =
@@ -816,6 +927,7 @@ namespace SonsVRMod
             MelonLogger.Warning("[VRPlayer] *** VRPlayer DESTROYED ***");
             SonsVRMod.onSceneLoaded -= OnSceneLoaded;
             RestoreInventoryEyeCameraSettings();
+            RestoreNativePauseCanvas();
             DestroyTitleUiResources();
             DestroyInGameMenuResources();
             DestroyInventoryPointerResources();
@@ -936,7 +1048,10 @@ namespace SonsVRMod
             if (StereoRender?.Head == null || !StereoRender.HasValidHmdTrackingPose)
                 return false;
 
-            Pose controllerPose = NativeVRInput.GetPose("PoseRight");
+            // Resolve the device-specific SteamVR render-model "tip"
+            // component inside the DLL. This matches the dashboard aim axis
+            // without changing action manifests or raw hand tracking.
+            Pose controllerPose = NativeVRInput.GetRightPointerPose();
             if (controllerPose.position.sqrMagnitude < 0.000001f &&
                 controllerPose.rotation == Quaternion.identity)
                 return false;
@@ -1309,6 +1424,21 @@ namespace SonsVRMod
             return Quaternion.LookRotation(forward.normalized, Vector3.up);
         }
 
+        private void AlignBodyToInteractiveGameplayCamera()
+        {
+            if (UsedCamera == null || Body == null || StereoRender?.Head == null)
+                return;
+
+            Vector3 gameplayForward = LocalPlayer != null
+                ? LocalPlayer.transform.forward
+                : UsedCamera.transform.forward;
+            Quaternion gameplayYaw = GetLevelYawRotation(gameplayForward);
+            Quaternion headLocalYaw =
+                GetLevelYawRotation(StereoRender.Head.localRotation * Vector3.forward);
+            Body.rotation = gameplayYaw * Quaternion.Inverse(headLocalYaw);
+            _sourceCameraRotationInitialized = false;
+        }
+
         private bool IsInteractiveGameplayCamera()
         {
             return _interactiveGameplayCamera;
@@ -1321,17 +1451,130 @@ namespace SonsVRMod
                  UsedCamera.name.Equals("MainCameraCustcene"));
         }
 
+        private bool IsPostBootScriptedOpening()
+        {
+            return UsedCamera != null &&
+                UsedCamera.name.Equals("MainCameraFP") &&
+                !_cutscenePlaying &&
+                !_interactiveGameplayCamera;
+        }
+
+        private Quaternion GetPostBootScriptedOpeningRotation(Vector3 forward)
+        {
+            Vector3 avatarForward = LocalPlayer != null
+                ? LocalPlayer.transform.forward
+                : Body != null
+                    ? Body.forward
+                    : Vector3.forward;
+            avatarForward = Vector3.ProjectOnPlane(
+                avatarForward,
+                Vector3.up);
+            if (avatarForward.sqrMagnitude < 0.0001f)
+                avatarForward = Vector3.forward;
+            avatarForward.Normalize();
+
+            if (forward.sqrMagnitude < 0.0001f)
+                return Quaternion.LookRotation(avatarForward, Vector3.up);
+            forward.Normalize();
+
+            Vector3 avatarRight =
+                Vector3.Cross(Vector3.up, avatarForward).normalized;
+            float authoredPitch =
+                Vector3.SignedAngle(avatarForward, forward, avatarRight);
+            float comfortPitch = Mathf.Clamp(authoredPitch, -80f, 80f);
+            Vector3 comfortForward =
+                Quaternion.AngleAxis(comfortPitch, avatarRight) *
+                avatarForward;
+
+            return Quaternion.LookRotation(comfortForward, Vector3.up);
+        }
+
+        public void ResetAuthoredCinematicReferenceAtVisibleHandoff()
+        {
+            if (!IsAuthoredCinematicCamera())
+                return;
+
+            _authoredReferenceResetPending = false;
+            _sourceCameraRotationInitialized = false;
+            MelonLogger.Msg(
+                "[VR Camera] Reset relative HMD reference at visible " +
+                "cinematic handoff.");
+        }
+
+        public void NotifyRenderedFrameForAuthoredReferenceReset()
+        {
+            if (!_authoredReferenceResetPending)
+                return;
+
+            if (!IsAuthoredCinematicCamera())
+            {
+                _authoredReferenceResetPending = false;
+                return;
+            }
+
+            if (_authoredReferenceResetFramesRemaining > 0)
+            {
+                _authoredReferenceResetFramesRemaining--;
+                return;
+            }
+
+            _authoredReferenceResetPending = false;
+            _sourceCameraRotationInitialized = false;
+            MelonLogger.Msg(
+                "[VR Camera] Reset relative HMD reference after authored " +
+                "camera handoff rendered.");
+        }
+
+        private void QueueAuthoredReferenceResetAfterRenderedFrame(
+            string boundary)
+        {
+            _authoredReferenceResetPending = true;
+            _authoredReferenceResetFramesRemaining = 1;
+            MelonLogger.Msg(
+                $"[VR Camera] Preserved relative HMD reference through " +
+                $"{boundary}; neutral reset queued after the new shot renders.");
+        }
+
         private Quaternion GetComfortCameraRotation(Vector3 forward)
         {
             if (forward.sqrMagnitude < 0.0001f)
                 return Quaternion.identity;
 
             forward.Normalize();
-            Vector3 up = Vector3.up;
-            if (Mathf.Abs(Vector3.Dot(forward, up)) > 0.999f)
-                up = Body != null ? Body.up : Vector3.forward;
+            Vector3 levelUp = Vector3.ProjectOnPlane(Vector3.up, forward);
+            if (!_sourceCameraRotationInitialized)
+            {
+                if (levelUp.sqrMagnitude < 0.0001f)
+                    levelUp = Body != null
+                        ? Vector3.ProjectOnPlane(Body.up, forward)
+                        : Vector3.ProjectOnPlane(Vector3.forward, forward);
 
-            return Quaternion.LookRotation(forward, up);
+                return Quaternion.LookRotation(forward, levelUp.normalized);
+            }
+
+            // Transport the prior orientation by the source camera's smallest
+            // forward-vector change. Unlike LookRotation(forward, worldUp),
+            // this remains continuous when a scripted pickup looks through
+            // straight down and the canonical world-up solution changes by
+            // 180 degrees.
+            Vector3 previousForward =
+                _lastSourceCameraRotation * Vector3.forward;
+            Quaternion transportedRotation =
+                Quaternion.FromToRotation(previousForward, forward) *
+                _lastSourceCameraRotation;
+
+            if (levelUp.sqrMagnitude < 0.0001f)
+                return transportedRotation;
+
+            Quaternion levelRotation =
+                Quaternion.LookRotation(forward, levelUp.normalized);
+
+            // Away from the vertical crossing, retain the normal level
+            // comfort solution. At the crossing, reject only its opposite
+            // roll branch and preserve the continuous transported solution.
+            return Quaternion.Angle(transportedRotation, levelRotation) < 90f
+                ? levelRotation
+                : transportedRotation;
         }
 
         private void UpdateCameraOwnershipState()
@@ -1343,6 +1586,8 @@ namespace SonsVRMod
                 firstPersonCharacter != null &&
                 firstPersonCharacter.enabled &&
                 !cutscenePlaying;
+            bool enteredInteractiveGameplay =
+                interactiveGameplayCamera && !_interactiveGameplayCamera;
 
             if (!_cameraOwnershipStateInitialized ||
                 cutscenePlaying != _cutscenePlaying ||
@@ -1358,6 +1603,13 @@ namespace SonsVRMod
 
             _cutscenePlaying = cutscenePlaying;
             _interactiveGameplayCamera = interactiveGameplayCamera;
+            if (enteredInteractiveGameplay)
+            {
+                AlignBodyToInteractiveGameplayCamera();
+                RebuildSharedCanvasForGameplayHandoff();
+                MelonLogger.Msg(
+                    "[VR Camera Ownership] Leveled VR body for interactive gameplay handoff.");
+            }
             UpdateIntroLaptopDiagnostics();
         }
 
@@ -1401,6 +1653,17 @@ namespace SonsVRMod
                 screenCount != _introLaptopScreenCount ||
                 closeTriggerActive != _introLaptopCloseTriggerActive ||
                 closeTriggerPath != _introLaptopCloseTriggerPath;
+            bool crashSequenceStarted =
+                _introLaptopCloseTriggerActive &&
+                !closeTriggerActive &&
+                _introLaptopScreenCount > 0 &&
+                _introLaptopCurrentScreen >= _introLaptopScreenCount - 1;
+
+            if (crashSequenceStarted && IsAuthoredCinematicCamera())
+            {
+                QueueAuthoredReferenceResetAfterRenderedFrame(
+                    "laptop/forearm-to-crash transition");
+            }
 
             if (closeTrigger != _introLaptopCloseTrigger)
             {
@@ -1775,7 +2038,7 @@ namespace SonsVRMod
 
         private bool IsPauseUiActive()
         {
-            return !IsTitleScene() && Time.timeScale <= 0.001f;
+            return !IsTitleScene() && NativePauseMenu.IsActive;
         }
 
         private bool IsMirroredGameUiActive()
@@ -1783,11 +2046,14 @@ namespace SonsVRMod
             return IsTitleScene() || IsPauseUiActive();
         }
 
-        // Input routing must remain title-only. Pause UI is mirrored by
-        // IsMirroredGameUiActive(), but it still needs normal gameplay
-        // navigation and Escape/cancel handling.
+        // Input routing remains title-only. The native pause menu keeps its
+        // normal EventSystem navigation and Escape/cancel handling.
         public bool IsTitleUiScene => IsTitleScene();
         public bool IsMirroredUiActive => IsMirroredGameUiActive();
+        public bool IsTitleLoadingPresentationVisible =>
+            _titleUiCaptureStarted &&
+            _titleUiPanel != null &&
+            _titleUiPanel.activeInHierarchy;
 
         public float EffectiveYawOffset =>
             yawOffset + (IsTitleScene() ? TitleViewYawOffset : 0f);
@@ -1845,7 +2111,7 @@ namespace SonsVRMod
                 _titleUiCaptureStarted = false;
 
                 if (_titleUiPanelMaterial != null)
-                    _titleUiPanelMaterial.mainTexture = _titleUiTexture;
+                    SetTitleUiPanelTexture(_titleUiTexture);
             }
 
             if (_titleUiPanel == null)
@@ -1866,18 +2132,40 @@ namespace SonsVRMod
                 _titleUiPanelCollider = _titleUiPanel.GetComponent<Collider>();
                 FlipTitleUiPanelUvs();
 
-                Shader panelShader = Shader.Find("Unlit/Texture") ??
+                Shader panelShader = Shader.Find("HDRP/Unlit") ??
+                                     Shader.Find("Unlit/Texture") ??
                                      Shader.Find("Sprites/Default");
                 if (panelShader != null)
                 {
                     _titleUiPanelMaterial = new Material(panelShader)
                     {
                         name = "[VR UI] Title Panel Material",
-                        mainTexture = _titleUiTexture,
                         color = Color.white
                     };
+                    ConfigureOpaqueUiMaterial(_titleUiPanelMaterial, Color.white);
+                    SetTitleUiPanelTexture(_titleUiTexture);
                     _titleUiPanelRenderer.material = _titleUiPanelMaterial;
                 }
+
+                _titleUiBackdrop = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                _titleUiBackdrop.name = "[VR UI] Loading Backdrop";
+                _titleUiBackdrop.layer = TitleUiPanelLayer;
+                _titleUiBackdrop.transform.SetParent(StereoRender.Head, false);
+                Collider backdropCollider = _titleUiBackdrop.GetComponent<Collider>();
+                if (backdropCollider != null)
+                    Destroy(backdropCollider);
+                Renderer backdropRenderer = _titleUiBackdrop.GetComponent<Renderer>();
+                if (panelShader != null && backdropRenderer != null)
+                {
+                    _titleUiBackdropMaterial = new Material(panelShader)
+                    {
+                        name = "[VR UI] Loading Backdrop Material",
+                        color = Color.black
+                    };
+                    ConfigureOpaqueUiMaterial(_titleUiBackdropMaterial, Color.black);
+                    backdropRenderer.material = _titleUiBackdropMaterial;
+                }
+                _titleUiBackdrop.SetActive(false);
 
                 CreateTitleUiPointerVisuals();
                 MelonLogger.Msg(
@@ -1896,6 +2184,67 @@ namespace SonsVRMod
                 StereoRender.LeftCam.cullingMask |= 1 << TitleUiPanelLayer;
             if (StereoRender.RightCam != null)
                 StereoRender.RightCam.cullingMask |= 1 << TitleUiPanelLayer;
+        }
+
+        private static void ConfigureOpaqueUiMaterial(
+            Material material,
+            Color color)
+        {
+            if (material == null)
+                return;
+
+            material.color = color;
+            material.SetOverrideTag("RenderType", "Opaque");
+            material.renderQueue = 2000;
+            material.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            material.DisableKeyword("_ALPHATEST_ON");
+            SetMaterialFloatIfPresent(material, "_SurfaceType", 0f);
+            SetMaterialFloatIfPresent(material, "_BlendMode", 0f);
+            SetMaterialFloatIfPresent(material, "_AlphaCutoffEnable", 0f);
+            SetMaterialFloatIfPresent(material, "_SrcBlend", 1f);
+            SetMaterialFloatIfPresent(material, "_DstBlend", 0f);
+            SetMaterialFloatIfPresent(material, "_ZWrite", 1f);
+            SetMaterialColorIfPresent(material, "_Color", color);
+            SetMaterialColorIfPresent(material, "_BaseColor", color);
+            SetMaterialColorIfPresent(material, "_UnlitColor", color);
+        }
+
+        private void SetTitleUiPanelTexture(Texture texture)
+        {
+            if (_titleUiPanelMaterial == null)
+                return;
+
+            _titleUiPanelMaterial.mainTexture = texture;
+            SetMaterialTextureIfPresent(_titleUiPanelMaterial, "_MainTex", texture);
+            SetMaterialTextureIfPresent(_titleUiPanelMaterial, "_BaseColorMap", texture);
+            SetMaterialTextureIfPresent(_titleUiPanelMaterial, "_UnlitColorMap", texture);
+        }
+
+        private static void SetMaterialFloatIfPresent(
+            Material material,
+            string property,
+            float value)
+        {
+            if (material.HasProperty(property))
+                material.SetFloat(property, value);
+        }
+
+        private static void SetMaterialColorIfPresent(
+            Material material,
+            string property,
+            Color value)
+        {
+            if (material.HasProperty(property))
+                material.SetColor(property, value);
+        }
+
+        private static void SetMaterialTextureIfPresent(
+            Material material,
+            string property,
+            Texture value)
+        {
+            if (material.HasProperty(property))
+                material.SetTexture(property, value);
         }
 
         private void UpdateTitleUiPanelPose()
@@ -1917,6 +2266,18 @@ namespace SonsVRMod
             _titleUiPanel.transform.SetPositionAndRotation(
                 panelPosition,
                 panelRotation);
+            if (_titleUiBackdrop != null)
+            {
+                Vector3 backdropPosition =
+                    StereoRender.Head.position +
+                    viewForward * (TitleUiPanelDistance + 0.05f) +
+                    Vector3.up * TitleUiPanelVerticalOffset;
+                _titleUiBackdrop.transform.SetPositionAndRotation(
+                    backdropPosition,
+                    panelRotation);
+                _titleUiBackdrop.transform.localScale =
+                    new Vector3(8f, 8f, 1f);
+            }
         }
 
         private void FlipTitleUiPanelUvs()
@@ -1996,27 +2357,14 @@ namespace SonsVRMod
                 return false;
             }
 
-            Pose controllerPose = NativeVRInput.GetPose("PoseRight");
-            if (controllerPose.position.sqrMagnitude < 0.000001f &&
-                controllerPose.rotation == Quaternion.identity)
+            if (!TryGetControllerRay(out Ray ray))
             {
                 SetTitleUiPointerVisuals(false, Vector3.zero, Vector3.zero, false);
                 return false;
             }
 
-            Quaternion trackingToWorld =
-                StereoRender.Head.rotation *
-                Quaternion.Inverse(StereoRender.HmdTrackingRotation);
-            Vector3 controllerRelativeToHmd =
-                controllerPose.position - StereoRender.HmdTrackingPosition;
-            Vector3 rayOrigin =
-                StereoRender.Head.position +
-                trackingToWorld * controllerRelativeToHmd;
-            Vector3 rayDirection =
-                trackingToWorld *
-                (controllerPose.rotation * Vector3.forward);
-            rayDirection.Normalize();
-            Ray ray = new Ray(rayOrigin, rayDirection);
+            Vector3 rayOrigin = ray.origin;
+            Vector3 rayDirection = ray.direction;
 
             RaycastHit hit;
             bool panelHit = _titleUiPanelCollider.Raycast(ray, out hit, 4f);
@@ -2068,6 +2416,14 @@ namespace SonsVRMod
             bool showPanel = visible && _titleUiCaptureStarted;
             if (_titleUiPanel != null && _titleUiPanel.activeSelf != showPanel)
                 _titleUiPanel.SetActive(showPanel);
+            bool showBackdrop =
+                showPanel &&
+                StereoRender?.IsLoadingBlackoutActive == true;
+            if (_titleUiBackdrop != null &&
+                _titleUiBackdrop.activeSelf != showBackdrop)
+            {
+                _titleUiBackdrop.SetActive(showBackdrop);
+            }
 
             if (!showPanel)
                 SetTitleUiPointerVisuals(false, Vector3.zero, Vector3.zero, false);
@@ -2077,12 +2433,16 @@ namespace SonsVRMod
         {
             if (_titleUiPanel != null)
                 Destroy(_titleUiPanel);
+            if (_titleUiBackdrop != null)
+                Destroy(_titleUiBackdrop);
             if (_titleUiLaser != null)
                 Destroy(_titleUiLaser);
             if (_titleUiCursor != null)
                 Destroy(_titleUiCursor);
             if (_titleUiPanelMaterial != null)
                 Destroy(_titleUiPanelMaterial);
+            if (_titleUiBackdropMaterial != null)
+                Destroy(_titleUiBackdropMaterial);
             if (_titleUiLaserMaterial != null)
                 Destroy(_titleUiLaserMaterial);
             if (_titleUiTexture != null)
@@ -2092,6 +2452,7 @@ namespace SonsVRMod
             }
 
             _titleUiPanel = null;
+            _titleUiBackdrop = null;
             _titleUiLaser = null;
             _titleUiCursor = null;
             _titleUiTexture = null;
@@ -2107,6 +2468,399 @@ namespace SonsVRMod
 
             ConfigureKnownCanvasForVR(_screenSpaceCanvas);
             ConfigureKnownCanvasForVR(_playerMiniMapCanvas);
+        }
+
+        private void UpdateNativePauseCanvas(bool pauseActive)
+        {
+            if (!pauseActive)
+            {
+                RestoreNativePauseCanvas();
+                return;
+            }
+
+            if (StereoRender?.Head == null)
+                return;
+
+            if (_nativePauseMenu == null || _nativePauseCanvas == null)
+            {
+                if (Time.unscaledTime < _nextNativePauseCanvasScanTime)
+                    return;
+
+                _nextNativePauseCanvasScanTime = Time.unscaledTime + 0.5f;
+                FindNativePauseCanvas();
+            }
+
+            if (_nativePauseCanvas == null)
+                return;
+
+            if (!_nativePauseCanvasConverted)
+            {
+                CreateNativePauseWorldCanvas();
+                _nativePauseCanvasConverted = true;
+            }
+
+            PositionNativePauseCanvas();
+        }
+
+        private void FindNativePauseCanvas()
+        {
+            if (_nativePauseMenu == null)
+            {
+                NativePauseMenu[] pauseMenus =
+                    GameObject.FindObjectsOfType<NativePauseMenu>(true);
+                for (int i = 0; i < pauseMenus.Length; i++)
+                {
+                    NativePauseMenu candidate = pauseMenus[i];
+                    if (candidate == null)
+                        continue;
+
+                    if (_nativePauseMenu == null ||
+                        candidate.gameObject.activeInHierarchy)
+                    {
+                        _nativePauseMenu = candidate;
+                    }
+
+                    if (candidate.gameObject.activeInHierarchy)
+                        break;
+                }
+            }
+
+            if (_nativePauseMenu == null)
+                return;
+
+            _nativePauseCanvas =
+                _nativePauseMenu.GetComponentInParent<Canvas>() ??
+                _nativePauseMenu.GetComponentInChildren<Canvas>(true);
+
+            if (_nativePauseCanvas == null &&
+                _nativePauseMenu._activateForMenu != null)
+            {
+                for (int i = 0;
+                     i < _nativePauseMenu._activateForMenu.Count;
+                     i++)
+                {
+                    GameObject menuObject =
+                        _nativePauseMenu._activateForMenu[i];
+                    if (menuObject == null)
+                        continue;
+
+                    _nativePauseCanvas =
+                        menuObject.GetComponentInParent<Canvas>() ??
+                        menuObject.GetComponentInChildren<Canvas>(true);
+                    if (_nativePauseCanvas != null)
+                        break;
+                }
+            }
+
+            if (_nativePauseCanvas != null)
+            {
+                MelonLogger.Msg(
+                    $"[VR Pause UI] Found native PauseMenu " +
+                    $"'{GetTransformPath(_nativePauseMenu.transform)}'; " +
+                    $"canvas='{GetTransformPath(_nativePauseCanvas.transform)}'.");
+            }
+            else
+            {
+                MelonLogger.Warning(
+                    "[VR Pause UI] Native PauseMenu is active but no owning " +
+                    "Canvas was found.");
+            }
+        }
+
+        private void PositionNativePauseCanvas()
+        {
+            if (_nativePauseWorldCanvas == null || StereoRender?.Head == null)
+                return;
+
+            Vector3 flatForward = StereoRender.Head.forward;
+            flatForward.y = 0f;
+            if (flatForward.sqrMagnitude < 0.0001f)
+                flatForward = Body != null ? Body.forward : Vector3.forward;
+            flatForward.Normalize();
+
+            Vector3 position =
+                StereoRender.Head.position + flatForward * 1.2f;
+            Quaternion rotation =
+                Quaternion.LookRotation(flatForward, Vector3.up);
+            _nativePauseWorldCanvas.transform.SetPositionAndRotation(
+                position,
+                rotation);
+            _nativePauseWorldCanvas.worldCamera =
+                StereoRender.RightCam ?? UsedCamera;
+            Canvas.ForceUpdateCanvases();
+        }
+
+        private void CreateNativePauseWorldCanvas()
+        {
+            if (_nativePauseMenu == null || _nativePauseCanvas == null)
+                return;
+
+            Transform menuTransform = _nativePauseMenu.transform;
+            _nativePauseOriginalParent = menuTransform.parent;
+            _nativePauseOriginalLocalPosition = menuTransform.localPosition;
+            _nativePauseOriginalLocalRotation = menuTransform.localRotation;
+            _nativePauseOriginalLocalScale = menuTransform.localScale;
+
+            GameObject canvasObject = new GameObject("[VR UI] Native Pause Canvas");
+            canvasObject.layer = TitleUiPanelLayer;
+            if (_nativePauseCanvas.transform.parent != null)
+                canvasObject.transform.SetParent(
+                    _nativePauseCanvas.transform.parent,
+                    false);
+
+            _nativePauseWorldCanvas = canvasObject.AddComponent<Canvas>();
+            _nativePauseWorldCanvas.renderMode = RenderMode.WorldSpace;
+            _nativePauseWorldCanvas.enabled = true;
+            _nativePauseWorldCanvas.overrideSorting = true;
+            _nativePauseWorldCanvas.sortingOrder = 1000;
+            _nativePauseWorldCanvas.worldCamera =
+                StereoRender?.RightCam ?? UsedCamera;
+
+            RectTransform rectTransform =
+                canvasObject.GetComponent<RectTransform>();
+            rectTransform.anchorMin = new Vector2(0.5f, 0.5f);
+            rectTransform.anchorMax = new Vector2(0.5f, 0.5f);
+            rectTransform.pivot = new Vector2(0.5f, 0.5f);
+            rectTransform.sizeDelta = new Vector2(1920f, 1080f);
+            canvasObject.transform.localScale = Vector3.one * (0.8f / 1080f);
+
+            CanvasScaler scaler = canvasObject.AddComponent<CanvasScaler>();
+            scaler.uiScaleMode = CanvasScaler.ScaleMode.ConstantPixelSize;
+            scaler.scaleFactor = 1f;
+            scaler.referencePixelsPerUnit = 100f;
+            canvasObject.AddComponent<GraphicRaycaster>();
+
+            menuTransform.SetParent(canvasObject.transform, false);
+            menuTransform.localPosition = Vector3.zero;
+            menuTransform.localRotation = Quaternion.identity;
+            menuTransform.localScale = Vector3.one;
+
+            MelonLogger.Msg(
+                $"[VR Pause UI] Reparented native PauseMenu " +
+                $"'{GetTransformPath(menuTransform)}' to dedicated world-space canvas.");
+        }
+
+        private void RebuildSharedCanvasForGameplayHandoff()
+        {
+            if (_screenSpaceCanvas == null || _screenCanvasOriginalState == null)
+                return;
+
+            // Opening cinematics and gameplay share this Canvas. Re-enter its
+            // native screen-space state once at the ownership handoff so stale
+            // opening layout geometry cannot remain in the VR eye corner,
+            // then immediately convert the same canvas back for gameplay HUD.
+            RestoreScreenCanvasForDesktopOverlay();
+            ConfigureKnownCanvasForVR(_screenSpaceCanvas);
+            UpdateCanvasPositionForVR();
+            Canvas.ForceUpdateCanvases();
+            MelonLogger.Msg(
+                "[VR UI] Rebuilt shared canvas for gameplay handoff.");
+        }
+
+        private ScreenCanvasState CaptureCanvasState(Canvas canvas)
+        {
+            if (canvas == null)
+                return null;
+
+            RectTransform rectTransform =
+                canvas.GetComponent<RectTransform>();
+            CanvasScaler scaler = canvas.GetComponent<CanvasScaler>();
+            Transform[] transforms =
+                canvas.GetComponentsInChildren<Transform>(true);
+            GameObject[] layerObjects = new GameObject[transforms.Length];
+            int[] layers = new int[transforms.Length];
+            for (int i = 0; i < transforms.Length; i++)
+            {
+                layerObjects[i] = transforms[i].gameObject;
+                layers[i] = transforms[i].gameObject.layer;
+            }
+
+            return new ScreenCanvasState
+            {
+                RenderMode = canvas.renderMode,
+                WorldCamera = canvas.worldCamera,
+                Enabled = canvas.enabled,
+                OverrideSorting = canvas.overrideSorting,
+                SortingOrder = canvas.sortingOrder,
+                Parent = canvas.transform.parent,
+                LocalPosition = canvas.transform.localPosition,
+                LocalRotation = canvas.transform.localRotation,
+                LocalScale = canvas.transform.localScale,
+                HasRectTransform = rectTransform != null,
+                AnchorMin = rectTransform != null
+                    ? rectTransform.anchorMin
+                    : Vector2.zero,
+                AnchorMax = rectTransform != null
+                    ? rectTransform.anchorMax
+                    : Vector2.zero,
+                AnchoredPosition = rectTransform != null
+                    ? rectTransform.anchoredPosition
+                    : Vector2.zero,
+                SizeDelta = rectTransform != null
+                    ? rectTransform.sizeDelta
+                    : Vector2.zero,
+                Pivot = rectTransform != null
+                    ? rectTransform.pivot
+                    : Vector2.zero,
+                HasScaler = scaler != null,
+                ScalerEnabled = scaler != null && scaler.enabled,
+                HadGraphicRaycaster =
+                    canvas.GetComponent<GraphicRaycaster>() != null,
+                LayerObjects = layerObjects,
+                Layers = layers
+            };
+        }
+
+        private void RestoreNativePauseCanvas()
+        {
+            if (!_nativePauseCanvasConverted)
+                return;
+
+            if (_nativePauseMenu != null && _nativePauseOriginalParent != null)
+            {
+                Transform menuTransform = _nativePauseMenu.transform;
+                menuTransform.SetParent(_nativePauseOriginalParent, false);
+                menuTransform.localPosition = _nativePauseOriginalLocalPosition;
+                menuTransform.localRotation = _nativePauseOriginalLocalRotation;
+                menuTransform.localScale = _nativePauseOriginalLocalScale;
+            }
+
+            if (_nativePauseWorldCanvas != null)
+                Destroy(_nativePauseWorldCanvas.gameObject);
+
+            _nativePauseWorldCanvas = null;
+            _nativePauseOriginalParent = null;
+            MelonLogger.Msg(
+                "[VR Pause UI] Restored native PauseMenu parent after close.");
+            _nativePauseCanvasConverted = false;
+        }
+
+        private void RestoreCanvasState(
+            Canvas canvas,
+            ScreenCanvasState state)
+        {
+            if (canvas == null || state == null)
+                return;
+
+            Transform canvasTransform = canvas.transform;
+            canvasTransform.SetParent(state.Parent, false);
+            canvasTransform.localPosition = state.LocalPosition;
+            canvasTransform.localRotation = state.LocalRotation;
+            canvasTransform.localScale = state.LocalScale;
+            canvas.renderMode = state.RenderMode;
+            canvas.worldCamera = state.WorldCamera;
+            canvas.enabled = state.Enabled;
+            canvas.overrideSorting = state.OverrideSorting;
+            canvas.sortingOrder = state.SortingOrder;
+
+            RectTransform rectTransform =
+                canvas.GetComponent<RectTransform>();
+            if (state.HasRectTransform && rectTransform != null)
+            {
+                rectTransform.anchorMin = state.AnchorMin;
+                rectTransform.anchorMax = state.AnchorMax;
+                rectTransform.anchoredPosition = state.AnchoredPosition;
+                rectTransform.sizeDelta = state.SizeDelta;
+                rectTransform.pivot = state.Pivot;
+            }
+
+            CanvasScaler scaler = canvas.GetComponent<CanvasScaler>();
+            if (state.HasScaler && scaler != null)
+                scaler.enabled = state.ScalerEnabled;
+
+            int layerCount = state.LayerObjects != null && state.Layers != null
+                ? Mathf.Min(state.LayerObjects.Length, state.Layers.Length)
+                : 0;
+            for (int i = 0; i < layerCount; i++)
+            {
+                if (state.LayerObjects[i] != null)
+                    state.LayerObjects[i].layer = state.Layers[i];
+            }
+
+            if (!state.HadGraphicRaycaster)
+            {
+                GraphicRaycaster addedRaycaster =
+                    canvas.GetComponent<GraphicRaycaster>();
+                if (addedRaycaster != null)
+                    Destroy(addedRaycaster);
+            }
+        }
+
+        private void ConvertNativePauseCanvasToWorldSpace(Canvas canvas)
+        {
+            if (canvas == null)
+                return;
+
+            RectTransform rectTransform =
+                canvas.GetComponent<RectTransform>();
+            CanvasScaler scaler = canvas.GetComponent<CanvasScaler>();
+
+            float canvasWidth = rectTransform != null
+                ? rectTransform.rect.width
+                : 0f;
+            float canvasHeight = rectTransform != null
+                ? rectTransform.rect.height
+                : 0f;
+
+            if ((canvasWidth <= 1f || canvasHeight <= 1f) && scaler != null)
+            {
+                canvasWidth = scaler.referenceResolution.x;
+                canvasHeight = scaler.referenceResolution.y;
+            }
+
+            if (canvasWidth <= 1f)
+                canvasWidth = Screen.width > 1 ? Screen.width : 1920f;
+            if (canvasHeight <= 1f)
+                canvasHeight = Screen.height > 1 ? Screen.height : 1080f;
+
+            canvas.renderMode = RenderMode.WorldSpace;
+            canvas.enabled = true;
+            canvas.overrideSorting = true;
+            canvas.sortingOrder = 1000;
+
+            // Screen-space canvases receive their dimensions implicitly. The
+            // Sons pause root is serialized as a zero-sized RectTransform, so
+            // preserve the resolved screen dimensions explicitly in world
+            // space or the menu plane collapses on the following layout pass.
+            if (rectTransform != null)
+            {
+                Vector2 center = new Vector2(0.5f, 0.5f);
+                rectTransform.anchorMin = center;
+                rectTransform.anchorMax = center;
+                rectTransform.anchoredPosition = Vector2.zero;
+                rectTransform.sizeDelta =
+                    new Vector2(canvasWidth, canvasHeight);
+                rectTransform.pivot = center;
+            }
+
+            canvas.transform.localScale =
+                Vector3.one * (0.8f / canvasHeight);
+
+            if (scaler != null)
+                scaler.enabled = false;
+
+            Canvas.ForceUpdateCanvases();
+
+            canvas.worldCamera = StereoRender?.RightCam ?? UsedCamera;
+
+            int uiLayer = TitleUiPanelLayer;
+            SetLayerRecursively(canvas.gameObject, uiLayer);
+            if (canvas.GetComponent<GraphicRaycaster>() == null)
+                canvas.gameObject.AddComponent<GraphicRaycaster>();
+
+            if (UsedCamera != null && uiLayer >= 0)
+                UsedCamera.cullingMask |= 1 << uiLayer;
+            if (uiLayer >= 0 && StereoRender != null)
+            {
+                if (StereoRender.LeftCam != null)
+                    StereoRender.LeftCam.cullingMask |= 1 << uiLayer;
+                if (StereoRender.RightCam != null)
+                    StereoRender.RightCam.cullingMask |= 1 << uiLayer;
+            }
+
+            MelonLogger.Msg(
+                $"[VR Pause UI] Preserved native pause canvas at " +
+                $"{canvasWidth:0}x{canvasHeight:0} world-space pixels.");
         }
 
         private void ConfigureKnownCanvasForVR(Canvas canvas)
@@ -2175,10 +2929,301 @@ namespace SonsVRMod
             Transform canvasTransform = playerStandin.transform.Find("PlayerUI/ScreenSpaceCanvas");
             if (canvasTransform != null)
             {
-                canvasTransform.localScale = Vector3.one;
                 _screenSpaceCanvas = canvasTransform.GetComponent<Canvas>();
                 CaptureScreenCanvasOriginalState();
             }
+        }
+
+        private void UpdateOpeningSubtitleCanvas(bool visible)
+        {
+            if (!visible)
+            {
+                RestoreOpeningSubtitleCanvas();
+                return;
+            }
+
+            if (StereoRender?.Head == null)
+                return;
+
+            if (_openingSubtitleCanvas == null)
+                CreateOpeningSubtitleCanvas();
+            if (_openingSubtitleCanvas == null)
+                return;
+
+            Vector3 viewForward = StereoRender.Head.forward;
+            if (viewForward.sqrMagnitude < 0.0001f)
+                return;
+            viewForward.Normalize();
+
+            _openingSubtitleCanvas.transform.SetPositionAndRotation(
+                StereoRender.Head.position + viewForward * 1.2f + Vector3.up * 0.1f,
+                Quaternion.LookRotation(viewForward, Vector3.up));
+            _openingSubtitleCanvas.worldCamera = StereoRender.RightCam ?? UsedCamera;
+        }
+
+        private void CreateOpeningSubtitleCanvas()
+        {
+            if (_screenSpaceCanvas == null)
+                FindInventoryCanvas();
+            if (_screenSpaceCanvas == null)
+                return;
+
+            Transform subtitle =
+                _screenSpaceCanvas.transform.Find("GlobalSubtitlesPlayer");
+            if (subtitle == null)
+                return;
+
+            _openingSubtitleTransform = subtitle;
+            _openingSubtitleOriginalParent = subtitle.parent;
+            _openingSubtitleOriginalLocalPosition = subtitle.localPosition;
+            _openingSubtitleOriginalLocalRotation = subtitle.localRotation;
+            _openingSubtitleOriginalLocalScale = subtitle.localScale;
+            RectTransform subtitleRect = subtitle as RectTransform;
+            if (subtitleRect != null)
+            {
+                _openingSubtitleOriginalAnchorMin = subtitleRect.anchorMin;
+                _openingSubtitleOriginalAnchorMax = subtitleRect.anchorMax;
+                _openingSubtitleOriginalAnchoredPosition = subtitleRect.anchoredPosition;
+                _openingSubtitleOriginalSizeDelta = subtitleRect.sizeDelta;
+                _openingSubtitleOriginalPivot = subtitleRect.pivot;
+            }
+
+            GameObject canvasObject =
+                new GameObject("[VR UI] Opening Subtitles Canvas");
+            canvasObject.layer = TitleUiPanelLayer;
+            _openingSubtitleCanvas = canvasObject.AddComponent<Canvas>();
+            _openingSubtitleCanvas.renderMode = RenderMode.WorldSpace;
+            _openingSubtitleCanvas.overrideSorting = true;
+            _openingSubtitleCanvas.sortingOrder = 1000;
+            _openingSubtitleCanvas.worldCamera = StereoRender.RightCam ?? UsedCamera;
+
+            RectTransform canvasRect =
+                canvasObject.GetComponent<RectTransform>();
+            canvasRect.anchorMin = new Vector2(0.5f, 0.5f);
+            canvasRect.anchorMax = new Vector2(0.5f, 0.5f);
+            canvasRect.pivot = new Vector2(0.5f, 0.5f);
+            canvasRect.sizeDelta = new Vector2(1920f, 1080f);
+            canvasObject.transform.localScale = Vector3.one * (0.8f / 1080f);
+
+            subtitle.SetParent(canvasObject.transform, false);
+            subtitle.localPosition = _openingSubtitleOriginalLocalPosition;
+            subtitle.localRotation = _openingSubtitleOriginalLocalRotation;
+            subtitle.localScale = _openingSubtitleOriginalLocalScale;
+            if (subtitleRect != null)
+            {
+                subtitleRect.anchorMin = _openingSubtitleOriginalAnchorMin;
+                subtitleRect.anchorMax = _openingSubtitleOriginalAnchorMax;
+                subtitleRect.anchoredPosition =
+                    _openingSubtitleOriginalAnchoredPosition;
+                subtitleRect.sizeDelta = _openingSubtitleOriginalSizeDelta;
+                subtitleRect.pivot = _openingSubtitleOriginalPivot;
+            }
+
+            SetLayerRecursively(subtitle.gameObject, TitleUiPanelLayer);
+            MelonLogger.Msg(
+                "[VR UI] Isolated opening subtitles from the shared gameplay HUD canvas.");
+        }
+
+        private void RestoreOpeningSubtitleCanvas()
+        {
+            if (_openingSubtitleTransform != null &&
+                _openingSubtitleOriginalParent != null)
+            {
+                RectTransform subtitleRect =
+                    _openingSubtitleTransform as RectTransform;
+                _openingSubtitleTransform.SetParent(
+                    _openingSubtitleOriginalParent,
+                    false);
+                _openingSubtitleTransform.localPosition =
+                    _openingSubtitleOriginalLocalPosition;
+                _openingSubtitleTransform.localRotation =
+                    _openingSubtitleOriginalLocalRotation;
+                _openingSubtitleTransform.localScale =
+                    _openingSubtitleOriginalLocalScale;
+                if (subtitleRect != null)
+                {
+                    subtitleRect.anchorMin = _openingSubtitleOriginalAnchorMin;
+                    subtitleRect.anchorMax = _openingSubtitleOriginalAnchorMax;
+                    subtitleRect.anchoredPosition =
+                        _openingSubtitleOriginalAnchoredPosition;
+                    subtitleRect.sizeDelta = _openingSubtitleOriginalSizeDelta;
+                    subtitleRect.pivot = _openingSubtitleOriginalPivot;
+                }
+            }
+
+            if (_openingSubtitleCanvas != null)
+                Destroy(_openingSubtitleCanvas.gameObject);
+
+            _openingSubtitleCanvas = null;
+            _openingSubtitleTransform = null;
+            _openingSubtitleOriginalParent = null;
+        }
+
+        private void UpdateAuthoredFadeBlackout()
+        {
+            if (StereoRender == null)
+                return;
+            if (IsTitleScene())
+            {
+                _authoredFadeAwaitingPostBranchClear = false;
+                SetAuthoredFadeBlackoutLatched(false);
+                return;
+            }
+
+            // Each crash branch owns a FadeToBlack controller which can already
+            // be saturated when its camera is adopted. That is an authored
+            // branch transition, not the final knockout before the boot scene.
+            // Wait for the branch to hand off and for native fade-from-black to
+            // begin before accepting a later fade-to-black as the terminal one.
+            if (IsBranchCrashCamera())
+            {
+                _authoredFadeAwaitingPostBranchClear = true;
+                SetAuthoredFadeBlackoutLatched(false);
+                return;
+            }
+
+            if (Time.unscaledTime >= _nextAuthoredFadeScanTime)
+            {
+                _nextAuthoredFadeScanTime = Time.unscaledTime + 0.25f;
+                _authoredFadeControllers =
+                    GameObject.FindObjectsOfType<NativeFadeToBlack>(true);
+            }
+
+            bool reachedBlack = false;
+            bool authoredClearStarted = false;
+            for (int i = 0; i < _authoredFadeControllers.Length; i++)
+            {
+                NativeFadeToBlack fade = _authoredFadeControllers[i];
+                if (fade == null || !fade.isActiveAndEnabled)
+                    continue;
+
+                float current = Mathf.Max(fade._currentLinear, fade._currentSampled);
+                float volumeWeight = fade._volume != null
+                    ? fade._volume.weight
+                    : 0f;
+                reachedBlack |= current >= 0.98f || volumeWeight >= 0.98f;
+                authoredClearStarted |=
+                    fade._target < 0.5f &&
+                    current > 0.05f &&
+                    current < 0.98f;
+            }
+
+            if (_authoredFadeAwaitingPostBranchClear && authoredClearStarted)
+            {
+                _authoredFadeAwaitingPostBranchClear = false;
+                MelonLogger.Msg(
+                    "[VR Fade] Branch handoff cleared; terminal knockout observation armed.");
+            }
+
+            if (!_openingSequenceCompleted &&
+                !_authoredFadeAwaitingPostBranchClear &&
+                reachedBlack)
+                SetAuthoredFadeBlackoutLatched(true);
+            else if (_authoredFadeBlackoutLatched &&
+                     (authoredClearStarted || _interactiveGameplayCamera))
+                SetAuthoredFadeBlackoutLatched(false);
+        }
+
+        private bool IsBranchCrashCamera()
+        {
+            for (Transform current = UsedCamera?.transform;
+                 current != null;
+                 current = current.parent)
+            {
+                string name = current.name;
+                if (name.StartsWith("HelicopterTreeCrashCutscene") ||
+                    name.StartsWith("HelicopterOceanCrashCutscene") ||
+                    name.StartsWith("HelicopterSnowCrashCutscene"))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void SetAuthoredFadeBlackoutLatched(bool active)
+        {
+            if (_authoredFadeBlackoutLatched == active)
+                return;
+
+            _authoredFadeBlackoutLatched = active;
+            StereoRender?.SetAuthoredFadeBlackout(active);
+            MelonLogger.Msg(
+                active
+                    ? "[VR Fade] Latched authored knockout black."
+                    : "[VR Fade] Released authored knockout black on native fade-from-black.");
+        }
+
+        private void UpdateUnderwaterCustomPassesForVr()
+        {
+            if (_openingSequenceCompleted || IsTitleScene())
+                return;
+
+            if (Time.unscaledTime < _nextUnderwaterControllerScanTime)
+                return;
+
+            _nextUnderwaterControllerScanTime = Time.unscaledTime + 0.5f;
+            NativeSimpleUnderwaterController[] controllers =
+                GameObject.FindObjectsOfType<NativeSimpleUnderwaterController>(true);
+            for (int i = 0; i < controllers.Length; i++)
+            {
+                NativeSimpleUnderwaterController controller = controllers[i];
+                if (controller == null || !controller.gameObject.activeInHierarchy ||
+                    controller._customPassVolumes == null)
+                {
+                    continue;
+                }
+
+                for (int passIndex = 0;
+                     passIndex < controller._customPassVolumes.Length;
+                     passIndex++)
+                {
+                    var customPassVolume =
+                        controller._customPassVolumes[passIndex];
+                    if (customPassVolume == null ||
+                        !customPassVolume.useTargetCamera ||
+                        customPassVolume.targetCamera != UsedCamera)
+                    {
+                        continue;
+                    }
+
+                    _underwaterPassTargetStates.Add(
+                        new UnderwaterPassTargetState
+                        {
+                            Volume = customPassVolume,
+                            UseTargetCamera = customPassVolume.useTargetCamera,
+                            TargetCamera = customPassVolume.targetCamera
+                        });
+                    customPassVolume.useTargetCamera = false;
+                    MelonLogger.Msg(
+                        $"[VR Underwater] Opened custom pass volume " +
+                        $"'{customPassVolume.name}' to the VR eye cameras.");
+                }
+            }
+        }
+
+        private void RestoreUnderwaterCustomPassTargets()
+        {
+            for (int i = 0; i < _underwaterPassTargetStates.Count; i++)
+            {
+                UnderwaterPassTargetState state =
+                    _underwaterPassTargetStates[i];
+                if (state.Volume == null)
+                    continue;
+
+                state.Volume.targetCamera = state.TargetCamera;
+                state.Volume.useTargetCamera = state.UseTargetCamera;
+            }
+
+            _underwaterPassTargetStates.Clear();
+        }
+
+        private sealed class UnderwaterPassTargetState
+        {
+            public UnityEngine.Rendering.HighDefinition.CustomPassVolume Volume;
+            public bool UseTargetCamera;
+            public Camera TargetCamera;
         }
 
         private void CaptureScreenCanvasOriginalState()

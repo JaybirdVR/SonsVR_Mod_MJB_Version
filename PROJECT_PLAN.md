@@ -3,7 +3,7 @@
 This is the canonical guide for the project. Read it before changing code,
 building a DLL, deploying a DLL, or asking for another in-game test.
 
-Last updated: 2026-08-02
+Last updated: 2026-08-09
 
 ## Operating Rule
 
@@ -20,25 +20,168 @@ Before doing work:
    or test.
 4. Do not mix those phases without saying so.
 
-## Active Milestone: Stable Camera and UI Foundation
+## Active Milestone: Renderer Architecture Evaluation and Decision
+
+Goal: determine which VR rendering architecture SonsVR should be built around before spending more time repairing renderer-specific symptoms.
+
+Current SonsVR uses an inherited manual dual-eye/OpenVR path in which the authored desktop camera remains active while separate left/right Unity Cameras render to dedicated RenderTextures and are submitted manually to OpenVR. Current research has verified that this architecture requires explicit SonsVR ownership or synchronization across authored-camera transforms, HDRP camera data, Custom Pass targeting, camera transitions, blackout/fade behavior, and VR-specific UI presentation.
+
+Recent evidence strengthens the architectural question:
+
+- Current SonsVR's independent VR eye cameras require explicit `HDAdditionalCameraData` synchronization from the authored source camera.
+- Ocean `SimpleUnderwaterController` presentation requires explicit manipulation of shared `CustomPassVolume` camera targeting so both VR eyes participate.
+- A concrete stale-target/restoration defect was found in that underwater path: branch-local pass eligibility could survive an authored-camera handoff.
+- The correction is staged only in Debug build `6A8B9C24`; runtime/HMD behavior is untested and the installed DLL remains unchanged.
+- These findings do not prove the current renderer should be replaced. They are evidence that the project must distinguish isolated implementation bugs from systemic duplication caused by maintaining independent manually rendered eye cameras.
+
+The immediate task is a bounded renderer architecture review comparing:
+
+1. the current SonsVR manual dual-eye/OpenVR renderer;
+2. UnityVRMod;
+3. UUVR;
+4. a Unity XR/OpenXR-style rendering path in which Unity/XR, rather than SonsVR, owns stereo view generation and compositor submission;
+5. another architecture only if it contributes a directly relevant implementation pattern.
+
+The review must determine whether to:
+
+- retain the current renderer;
+- retain it but refactor/centralize duplicated synchronization;
+- replace only the rendering core while preserving other SonsVR systems;
+- prototype a bounded Unity XR/OpenXR-style path alongside the current renderer;
+- migrate toward another architecture;
+- or run two small prototypes because evidence is insufficient.
+
+Decision criteria:
+
+- authored-camera inheritance;
+- HDRP compatibility;
+- `HDAdditionalCameraData`;
+- Custom Passes and Volumes;
+- runtime camera components;
+- cinematic/source-camera transitions;
+- blackout/fade behavior;
+- UI compatibility;
+- performance and duplicate rendering cost;
+- single-pass stereo potential;
+- OpenXR/OpenVR viability;
+- IL2CPP feasibility;
+- migration complexity;
+- maintainability and game-update resilience.
+
+The Forest VR research is first-party architectural reference evidence for player-space, recentering, UI routing, input bridging, and inventory/hand ownership. It does **not** establish that The Forest uses the same manual dual-eye renderer as current SonsVR. Do not claim renderer equivalence without direct source evidence.
+
+Do not resume symptom-specific renderer fixes, UI repair, opening-camera repair, performance optimization, or broad refactoring until this architecture review produces a supported direction, except for one narrowly scoped experiment that is explicitly required to answer the architecture question.
+
+The staged ocean Custom Pass correction remains an untested experimental branch point. Do not deploy it automatically. The architecture review must explicitly decide whether to test it first, retain it untested, revert it before a prototype, or keep it regardless of renderer direction.
+
+## Paused Milestone: Stable Camera and UI Foundation
 
 Goal: complete one controlled opening-to-gameplay validation run without losing
 the intended camera, control, or essential UI.
 
 This milestone must be completed before motion-controlled hands or VRIK work.
 
+Current work is the controlled opening camera only. The loading transition
+passed on `3F739456` and must remain unchanged. From the first helicopter shot
+through the crash and pre-gameplay opening, the authored desktop camera owns
+the complete VR viewpoint every frame; independent HMD rotation must not
+accumulate across animation or branch-camera changes. Pause-menu, inventory,
+and controller-ray work remain shelved.
+
 ### Current staged build
 
 - Path:
   `SonsVR_Mod/bin/Debug/net6.0/SonsVR_Mod.dll`
 - SHA-256:
-  `18CD52772AD4882621E5B87F9C2BBDD47C681136480463EDF971CA9EE4918669`
+  `6A8B9C241380416D8570CCD8314E702B717255ADAE3E5EBBEA0652A70F25D281`
 - Configuration: Debug
-- Deployment state: installed and verified by the user. Installed SHA-256
-  matches the staged DLL:
-  `18CD52772AD4882621E5B87F9C2BBDD47C681136480463EDF971CA9EE4918669`.
+- Deployment state: the newly staged build is not installed. The installed DLL
+  remains `7C8BDC6BE488C8E19F90B7F3E7E54E031506C7DE4F0C4417E818C680005B9BFD`;
+  no test outcome for that installed build was recorded during this task. The
+  earlier `6DB4EE38` ocean run passed the emergency-pouch orientation but failed
+  underwater presentation, opening HUD isolation, and the knockout-to-boot
+  blackout. Build `1A8C5727` passed cinematic-to-gameplay leveling.
 - Deployment ownership: only the user copies DLLs into the Steam/game
   directory. Codex must never write to the installed mod path.
+- Staged controlled-opening correction: retain the existing first-person VR
+  composition—authored avatar-camera movement plus relative HMD rotation.
+  Establish the neutral HMD reference when verified helicopter content first
+  becomes visible, rather than several hidden loading seconds earlier, and
+  preserve that reference across authored branch-camera switches. This keeps
+  natural rotational head-look without allowing a camera switch to redefine
+  the center or introduce a persistent left/down or reversed basis. Do not use
+  disabled/non-interactive gameplay as a proxy for cinematic ownership. No
+  loading presentation or pause-menu behavior was changed.
+- Staged drift-boundary refinement: when the shared helicopter hands into the
+  laptop/forearm crash sequence, when that shared sequence hands into the
+  selected tree/winter/ocean continuation, and when the continuation hands
+  into the universal boot sequence, preserve the passing reference for the
+  first newly rendered frame and then re-establish neutral. Together with the
+  existing visible-helicopter handoff, these are the four requested reset
+  points. This avoids a blind camera-adoption reset while bounding accumulated
+  tracking offset at authored shot boundaries. Natural rotational head-look
+  remains.
+- Staged native-effect correction: when a desktop source camera is adopted,
+  copy its `HDAdditionalCameraData` to both manually rendered VR eye cameras.
+  This supplies the HDRP volume/custom-pass policy required by the branch-owned
+  fade-to-black and ocean `SimpleUnderwater` presentation without changing any
+  source, body, head, or eye transform.
+- Staged pre-boot reset correction: preserve the passing authored reference
+  when `MainCameraFP` is adopted early, but do not queue a reset there. Runtime
+  evidence proves that adoption occurs roughly 29 seconds before the actual
+  cutscene boundary and introduced the visible pre-boot regression. The
+  existing interactive-gameplay handoff remains responsible for final leveling.
+- Staged emergency-pouch correction: recognize `MainCameraFP` after the native
+  cutscene flag drops but before interactive gameplay begins as the universal
+  post-boot scripted opening—not free gameplay. Follow its authored position;
+  derive yaw from the stable player-avatar origin, follow authored pitch only
+  to an 80-degree comfort limit, and keep roll level. Full crash-cinematic and
+  normal interactive-gameplay rotation paths remain unchanged.
+- Staged opening-HUD correction: do not force the serialized zero-scale shared
+  `ScreenSpaceCanvas` to scale one or convert the complete gameplay HUD during
+  the opening. Move only `GlobalSubtitlesPlayer` to a dedicated head-locked VR
+  canvas until the first interactive-gameplay handoff, then restore its native
+  hierarchy and begin the existing gameplay HUD path. AssetRipper identifies
+  `ToggleableHUD`, `PauseMenu`, `CutscenePrompts`, multiplayer panels, and the
+  subtitle player as separate direct children of the shared canvas; this keeps
+  subtitles without presenting the green lower-left HUD plane.
+- Staged authored-blackout correction: read the active native
+  `FadeToBlack` controllers' generated `_currentLinear`, `_currentSampled`,
+  `_target`, and Volume weight. Latch compositor black once the authored fade
+  reaches full knockout, preserve it across branch object/camera destruction,
+  and release only when the native fade-from-black has actually begun for the
+  boot scene. This is event/state driven and does not use a timer or camera
+  reset.
+- Staged branch-blackout refinement: do not accept a saturated
+  `FadeToBlack` while an active tree, ocean, or snow crash-branch camera is
+  selected. After that branch hands off, wait for its native fade-from-black
+  before arming the existing terminal-knockout latch. This preserves blackout
+  at the reconverged boot transition while keeping the branch crash visible.
+- Staged ocean-underwater correction: while the opening is active, remove the
+  current authored camera's `SimpleUnderwaterController` custom-pass volumes'
+  single target-camera restriction so HDRP executes their mask/custom passes
+  for both manual VR eye cameras as well as the desktop camera. Restore every
+  original target camera and `useTargetCamera` value when camera ownership
+  changes, at title, or at interactive-gameplay ownership so an ocean pass
+  cannot leak into the following authored shot.
+- Staged loading-transition correction: decouple blackout submission from eye
+  rendering. OpenVR receives a dedicated black texture while the eye cameras
+  continue rendering invisibly; a small bounded probe releases black only
+  after consecutive eye frames contain real scene contrast rather than the
+  uniform gray loading output. Preserve the existing mirrored Sons loading
+  presentation only while the VR player still owns `SonsTitleScene`; cut it
+  off immediately when `MainCameraCustcene` in `BlankScene` is adopted, even
+  though Unity's active scene and capture panel persist. Then use dedicated
+  black until scene content passes the probe. Because the capture becomes
+  translucent before camera adoption, also sample it directly and pass it
+  through only while the frame remains predominantly dark and opaque. No
+  timer or camera-orientation change is included. Keep mirroring the live
+  desktop loader, but render its VR panel through an explicitly opaque HDRP-
+  compatible material so framebuffer alpha cannot reveal the unfinished gray
+  world. While blackout is active, place a large opaque black head-locked quad
+  immediately behind the smaller live loader panel so unfinished world output
+  cannot appear around its edges. Dedicated black remains the fallback
+  whenever the panel is absent.
 - Staged correction: limit full authored camera rotation to an active native
   cutscene or a `MainCameraCustcene`; title/menu cameras retain the prior
   roll-stripped alignment.
@@ -54,6 +197,36 @@ This milestone must be completed before motion-controlled hands or VRIK work.
   `Physics.SphereCastAll` call that aborted every subsequent VR camera update;
   use the target's proven `Collider.Raycast` surface plus bounded geometric
   forgiveness without changing any cinematic transform behavior.
+- Verified gameplay-handoff correction: level the VR body when camera
+  ownership changes from cinematic/non-interactive to interactive gameplay.
+  Live validation showed exactly zero pitch and roll after the transition.
+- Failed pause-menu experiment on `DA643D67`: extending the title framebuffer
+  capture into paused gameplay activated its VR panel, but Unity's
+  `ScreenSpaceOverlay` pause UI was absent from the captured texture and the
+  desktop menu presentation also disappeared.
+- Staged pause-menu correction: restore framebuffer capture to title-only,
+  use `Sons.Gui.PauseMenu.IsActive` as the authoritative native pause state,
+  convert only the owning pause canvas to world space while open, place it
+  level in front of the HMD, and restore its original render mode, transform,
+  scaler, layers, and raycaster state when closed. The separate right-stick
+  comfort menu is unchanged.
+- AssetRipper-backed pause correction: preserve the resolved 1920x1080
+  dimensions explicitly when converting the zero-sized serialized
+  `ScreenSpaceCanvas` RectTransform to world space, then restore its original
+  anchors, pivot, position, and size when the pause menu closes.
+- Staged pause ownership correction: while the native pause menu is active,
+  stop the normal gameplay HUD pass from overwriting its level eye-height pose
+  and force the converted Canvas layout to rebuild.
+- Staged opening-to-gameplay UI correction: rebuild the shared
+  `ScreenSpaceCanvas` once at the interactive gameplay ownership handoff so
+  stale opening layout geometry does not remain in the lower-left VR eye.
+- Controller-ray correction: retain `/pose/raw` for hand tracking, resolve the
+  right controller render model's native `tip` component through OpenVR inside
+  the DLL, and route both title and in-game pointers through that shared aim
+  pose. No action-manifest or game-file replacement is required.
+- Pause visibility correction: reparent only the native `PauseMenu` to a
+  dedicated runtime world-space Canvas, leaving the shared `ScreenSpaceCanvas`
+  untouched and restoring the native parent on close.
 
 ### Included fixes awaiting verification
 
@@ -88,13 +261,13 @@ later item while an earlier blocking item is still unclassified.
 | Checkpoint | Required result | Status |
 | --- | --- | --- |
 | Title menu | Correct orientation, readable, controller interaction works | Pass on `4C16BB48`: corrected alignment and New Game selection worked |
-| Loading transition | Headset remains black until the authored scene is visible | Pass as part of the first user-confirmed perfect opening on `18CD5277` |
-| Helicopter seat | View faces the authored direction and is level | Pass: authored window view moved to an aligned laptop view; turning remained suppressed |
+| Loading transition | Headset remains black until the authored scene is visible | Pass on `3F739456`: live animated Sons loader remained fully visible with black surroundings, then transitioned directly into the helicopter with no gray leak |
+| Helicopter seat | Viewpoint remains correctly centered while preserving natural rotational head-look | Pass on `A5A4DFB5`: viewpoint was substantially better and stayed aligned through the shared helicopter sequence |
 | Laptop prompt | Final close/power state is visible and advances the sequence | Pass on `18CD5277`: sight acquired the authored trigger and the sequence advanced without freezing camera updates |
-| Helicopter crash | Scene renders continuously in the headset | Pass: headset followed the full authored tumble |
+| Helicopter crash | Animated viewpoint remains correctly based through the full crash while preserving natural rotational head-look | Tree branch repeated pass on installed `62248333`: during the 19:31 live run the user reported good POV throughout and the bridge followed the authored tree camera. Ocean POV was otherwise good on `62248333`, but the initial shared-helicopter alignment remained somewhat off and its underwater presentation is absent. Winter remains unverified on `62248333` |
 | Attacker/kick shot | Attacker is visible in the headset before the kick | Pass: complete boot/attacker action rendered correctly in FPV |
 | Kelvin inspection | View begins facing Kelvin at the authored close distance | Pending |
-| Gameplay spawn | Head height and forward direction are plausible | Pending |
+| Gameplay spawn | Head height and forward direction are plausible | Pass on `1A8C5727`: ownership handoff fired and the live rig measured exactly 0 degrees pitch and 0 degrees roll; user confirmed gameplay looked better |
 | HUD | Minimap, vitals, and prompts are readable and sensibly placed | Pending |
 | World interaction sight | Nearby targets remain selectable without exact head-gaze alignment | Fail: too strict |
 | VR comfort menu | Opens, renders, pointer works, and closes | Pending |
@@ -102,6 +275,69 @@ later item while an earlier blocking item is still unclassified.
 | Inventory mat | Mat is visible at the correct depth and position | Pass: visually correct |
 | Mat interaction | Controller ray can highlight and activate items | Fail: gaze does not highlight |
 | Inventory exit | Closing inventory restores locomotion and view | Pending |
+
+Post-boot pickup observation on installed `62248333`:
+
+- After the universal boot sequence, standing up and picking up the backpack
+  remain correct.
+- During the following scripted emergency-pouch pickup, the view rolls through
+  an upside-down orientation at the lowest downward point, then returns to
+  normal as the character stands.
+- This is consistent with the non-authored comfort rotation becoming singular
+  when camera forward approaches/crosses vertical and choosing the opposite
+  roll solution. Treat it separately from the four cinematic reference resets;
+  verify with source/VR rotations before changing the passing opening build.
+- The 19:31 tree run reproduced the emergency-pouch flip after interactive
+  gameplay had been established on `MainCameraFP`. The bridge did not observe a
+  camera-ID, cutscene, or loading-blackout transition during the pickup, and
+  the VR rig remained level outside the brief visual event. This narrows the
+  next capture to the source-camera forward vector and the temporary
+  `interactiveGameplay` state while the pickup animation crosses its lowest
+  point.
+
+Knockout-fade evidence on installed `62248333`:
+
+- The 19:31 tree run kept a good viewpoint but reproduced the brief world
+  flicker during the interval that should remain black before the boot scene.
+- `MainCameraFP` was selected at 19:36:55.169 while native cutscene ownership
+  was still active. The authored-reference reset completed at 19:36:55.350;
+  native cutscene ownership did not end until 19:37:25.516, and interactive
+  gameplay did not begin until 19:37:46.483.
+- The loading blackout was inactive throughout this flicker. This rules out a
+  loading-blackout release as the cause in the tree run and isolates the defect
+  to the native knockout/fade presentation not reaching the VR eye cameras.
+- AssetRipper confirms tree, ocean, and snow prefabs each contain an active
+  layer-18 `FirstPersonFadeToBlack` controller. It drives a branch-local HDRP
+  `FadeToBlackVolume` (priority 4, initial weight 0) at speed `0.2`.
+- Live inspection confirms each persistent VR eye has only `Transform` and
+  plain `Camera` components. Source inspection confirms the mod creates those
+  cameras without HDRP additional-camera data and never copies HDRP volume or
+  post-processing state from the authored source camera. The missing HDRP
+  camera integration is therefore the leading cause of the absent native fade.
+  It is also a strong candidate for the ocean underwater effect, but resolve
+  the ocean-specific effect object/profile before treating that as confirmed.
+
+Reset-regression evidence on installed `FE5ABD8E`:
+
+- A second tree run again passed the branch POV but reproduced the forbidden
+  scene flash immediately before the boot sequence. The user reports that this
+  flash did not exist before the multi-boundary camera-reset change and must be
+  treated as directly related to that regression range.
+- The build successfully mirrored HDRP camera data onto both eyes at every
+  source-camera adoption, but the flash remained. This weakens the hypothesis
+  that missing HDRP fade propagation alone causes the flash.
+- At 19:53:39.222 the mod adopted `MainCameraFP` while native cutscene
+  ownership was still true. The generic authored-camera transition path queued
+  the supposed branch-ending reset at 19:53:39.242 and executed it at
+  19:53:39.538. Native cutscene ownership did not end until 19:54:08.525,
+  nearly 29 seconds later; interactive gameplay began at 19:54:29.516.
+- Therefore the current fourth reset is not bound to the actual authored
+  branch-ending/boot event. It is a premature `MainCameraFP` camera-adoption
+  reset inside the still-authored ending. Remove that generic handoff reset and
+  bind any replacement to the real boot visibility/timeline boundary. Preserve
+  the passing tree camera composition and do not characterize the compulsory
+  emergency-pouch pickup as non-cinematic merely because the native cutscene
+  flag has already dropped.
 
 ### Opening camera defect contract
 
@@ -128,6 +364,17 @@ Observed behavior:
 - The opening can branch into different crash outcomes, including a
   tree/falling sequence, before converging on the `PRESS` badge and kick
   cinematic.
+- The shared opening starts at the window and emphasizes the lightning-lit
+  mountain, then forces a brief look downward at a life raft before the laptop
+  interaction in at least some runs. The raft was initially suspected to
+  identify the water branch, but it appeared again before the subsequent crash
+  outcome was known. Treat it as shared-or-branch-specific choreography until
+  the resulting crash is correlated across runs.
+- During the observed water run, the VR view felt almost 90 degrees wrong from
+  the beginning of this pre-laptop choreography, whereas non-water helicopter
+  laptop runs have aligned correctly. This means the water defect likely
+  begins in a branch-specific pre-laptop camera or camera basis; it is not
+  confined to the later ocean-impact camera.
 - During the post-impact boot sequence, subtitles render correctly in VR but
   the authored first-person action does not. Live capture showed the mod had
   already switched to `MainCameraFP` in `SonsMain` and attached `LocalPlayer`,
@@ -230,30 +477,118 @@ Successful opening validation on installed build `18CD5277`:
 - The run logged zero `Method unstripping failed` or IL2CPP-to-managed
   trampoline exceptions.
 
-Priority within the active milestone:
+Ocean-crash branch evidence on installed build `18CD5277`:
+
+- The RNG branch selected `MainCameraCustcene` instance `-330490` at
+  `HelicopterOceanCrashCutscene(Clone)/sceneReposition/introLakeCrash_ANIM_helicopter/Chopper/rotateOffset/chopper_CST1/moveOffset/playerCutScene/playerTactiRenderRig/Root/Hips/Spine/Spine1/Spine2/Neck/Neck1/Head/playerCameraNode/MainCameraCustcene`.
+- The VR rig inherited roughly 40 degrees of pitch and 91 degrees of roll in
+  the ocean cinematic. The desktop showed the authored underwater
+  presentation, but the VR eye cameras did not.
+- The current game dump confirms this branch owns `ShowDoorTrigger()` and
+  `BeginKickDoorSequence()`. The required kick-door target was not visible or
+  targetable in VR, and the sequence eventually advanced through its timeout
+  path. Reaching gameplay therefore does not prove the interaction passed.
+- One earlier timeout path bypassed the later boot/attacker scene and handed
+  directly to gameplay. A later water run that was manually skipped out of the
+  ocean segment did enter the normal boot/attacker scene with correct VR
+  alignment. Therefore the boot scene remains shared by the observed crash
+  outcomes; the prior bypass was progression-path behavior, not evidence that
+  the water branch lacks the boot scene.
+- After `MainCameraFP` became interactive, the live rig still carried roughly
+  -31 degrees pitch, -21 degrees yaw, and +4 degrees roll, matching the user's
+  persistent left/down view. `snapTurnOffset` was zero.
+- Verified cause: `SetSceneAndCamera()` levels the body only when
+  `MainCameraFP` is already interactive at camera-selection time. In this run
+  the camera appeared while the first-person controller was disabled; the
+  later false-to-true gameplay ownership transition did not level the body.
+- Fix the false-to-true interactive gameplay transition itself. Do not change
+  the snow-crash or boot/kick cinematic camera path, which already passes.
+
+Water-branch pre-laptop evidence from the `DA643D67` run:
+
+- The installed DLL was confirmed as `DA643D67`, so this run did not contain
+  the staged native pause-canvas implementation.
+- Before the laptop, the authored sequence deliberately looked down at a life
+  raft. A second observed raft run also produced the water crash, making the
+  raft-to-water correlation 2-for-2. This supports—but does not yet prove—that
+  the raft is a water-branch cue.
+- The VR view was already almost 90 degrees misaligned during this initial
+  look-around/raft sequence. The later live capture found
+  `MainCameraCustcene` instance `-330748`, native cutscene ownership active,
+  snap-turn offset `0`, and the VR body at approximately
+  `(304.2, 283.7, 9.1)` Euler rotation.
+- The first misaligned pre-laptop camera was not captured during the original
+  water run. The subsequent raft sequence used `MainCameraCustcene` instance
+  `-110544` under `OpeningCutscene/playerCameraNode`, with native cinematic
+  ownership and snap-turn offset `0`.
+- At the reported 180-degree failure, the selected camera had changed to
+  `MainCameraCustcene` instance `-330596`, rooted under
+  `HelicopterOceanCrashCutscene(Clone)`, while cinematic ownership remained
+  active and snap-turn offset remained `0`. The source camera local Euler
+  angles were approximately `(33.0, 57.1, 0.0)`, while the VR body was
+  approximately `(39.7, 137.2, 29.7)` and the HMD local yaw was approximately
+  `165.1` degrees.
+- The leading hypothesis is now **supported**: the visible 180-degree error is
+  introduced or exposed at the handoff from the shared `OpeningCutscene`
+  camera `-110544` to the ocean branch camera `-330596`, not by snap/smooth
+  turning. A branch-local basis correction should target this handoff only.
+- The orientation failure is not yaw-only. The same capture measured roughly
+  `+40` degrees pitch and `+30` degrees roll on the VR body, matching the
+  user's report that the headset was wrong across multiple axes.
+- The desktop ocean presentation includes an underwater filter/overlay that is
+  absent from both VR eyes. The authored source camera and VR eyes share
+  `Skybox` clearing, background color, depth/motion-vector textures, and zero
+  command buffers, so a missing legacy camera command buffer is ruled out.
+  The source camera uses culling mask `-262145`, HDR/MSAA disabled, and no
+  target texture; each VR eye uses mask `-1`, HDR/MSAA enabled, and its own
+  render texture. The persistent VR eye objects expose only `Transform` and
+  `Camera` components. The remaining likely mechanisms are a branch-owned
+  screen-space overlay, HDRP/custom-pass or volume state attached outside the
+  plain `Camera`, or a desktop-only compositing path. Inspect the ocean prefab
+  and its active overlay/volume objects before copying camera flags blindly.
+- Manually skipping the end of this ocean segment returned to the shared
+  boot/attacker sequence, where the headset view was correctly aligned. This
+  brackets both current ocean defects—multi-axis camera basis and missing
+  underwater presentation—to `HelicopterOceanCrashCutscene` and its underwater
+  presentation rather than `MainCameraFP` or the later boot camera.
+- Cheapest discriminating capture: on the next raft-cue run, record every
+  selected camera identity/path and source/VR transform from the initial window
+  view through the raft look and laptop return. Compare those values against
+  one aligned non-water run at the same three checkpoints.
+
+Priority within this paused milestone (resume only after renderer architecture decision):
 
 1. Align the game's interaction sight with the HMD view without modifying
    authored cinematic camera transforms. This blocks the intro-laptop close
    target, world pickups, and other essential interactions.
-2. Correct the `HelicopterTreeCrashCutscene` camera basis without changing the
-   snow-crash or boot/kick paths.
+2. Identify and correct branch-specific opening camera bases. Treat the water
+   branch as beginning before the laptop/raft cue, and keep water, tree,
+   hillside/snow, and boot/kick corrections isolated from each other.
 
 ### Opening camera inspection sequence
 
 Inspect one checkpoint at a time. Do not skip ahead until the bridge capture is
 complete for the current state.
 
-The opening has three pre-game scene phases, followed by normal gameplay:
+The opening branches before the laptop and has these phases, followed by normal
+gameplay:
 
-1. **Helicopter:** initial seated/laptop state through the in-flight crash.
-   Capture once before touching the turn stick, again when the laptop becomes
-   better aligned, and during the visible tumble.
-2. **Crash outcome:** the RNG-dependent tree, hanging, falling, water, or
-   equivalent post-helicopter branch.
-3. **Boot/attacker:** the final pre-game first-person sequence, including the
-   `PRESS` badge dialogue and kick/boot action.
-4. **Main gameplay:** `MainCameraFP` ownership is expected only after the boot
-   sequence has fully completed.
+1. **Shared helicopter establishment:** initial window view with the
+   lightning-lit mountain as the main authored focal point.
+2. **Pre-laptop choreography:** capture the selected camera before, during, and
+   immediately after the authored raft/look movement without touching the turn
+   stick. Record the eventual crash outcome before classifying this movement as
+   shared or branch-specific.
+3. **Laptop:** passenger-profile pages and final close/power interaction.
+   Capture whether the branch retains the same camera instance and local basis
+   when it returns to the laptop.
+4. **Crash execution:** RNG-dependent water, tree, hillside/snow, hanging, or
+   falling sequence. Capture each branch as a separate camera contract.
+5. **Boot/attacker:** the shared final pre-game first-person sequence, including
+   the `PRESS` badge dialogue and kick/boot action. Record any timeout or skip
+   path that bypasses it as a progression-path exception.
+6. **Main gameplay:** `MainCameraFP` ownership is expected only after the
+   authored branch has fully completed.
 
 Do not describe the boot sequence as part of main gameplay merely because the
 mod has already selected `MainCameraFP`; that premature selection is itself a
@@ -292,6 +627,36 @@ from and point along the corrected VR view.
 - Current-game metadata confirms mat objects expose `LayoutItem.OnMouseEnter`,
   `OnMouseOver`, and `OnMouseExit`; the staged build drives those callbacks
   from the right-controller ray.
+- The VR-only comfort menu and the game's native pause/options menu are
+  separate systems. Right-stick click toggles `[VR UI] In-Game Menu`; it is
+  expected to remain inactive when the game's pause menu is opened.
+- On the Quest controllers, `B` opens/closes the game's native pause/options
+  menu and `Y` opens the crafting inventory mat. Do not instruct the user to
+  press `Y` for pause-menu validation.
+- During a live native pause-menu test, the game paused and displayed its menu
+  on the desktop while the headset still did not show it. The mod had cached
+  `PlayerStandin/PlayerUI/ScreenSpaceCanvas`, but it has no native pause-state
+  or pause-menu-root binding. The existing `InputGamepadMenuHelper` bridge is
+  explicitly title-scene-only.
+- Native pause-canvas build `8B4C51C8` still failed visually. Live evidence
+  confirms state detection and conversion both ran: `PauseMenu._isActive=true`,
+  `IsMirroredUiActive=true`, and `ScreenSpaceCanvas` was active in
+  `WorldSpace` at the expected HMD-relative position and 1920x1080-derived
+  scale. The actual visuals remained absent in VR.
+- `PauseMenu._activateForMenu` identifies the authored roots
+  `TitleSceneLoader`, `PauseMenuPostProcessingVolume`, `MenuAudio`, `Panel`,
+  and `PauseMenuInputState`; options additionally use `OptionsPanel` and
+  `OptionsBacking`. This narrowed the serialized inspection to the activated
+  `Panel` and its owning Canvas.
+- The completed AssetRipper export places the native hierarchy in
+  `SonsMain.unity` as
+  `PlayerStandin/PlayerUI/ScreenSpaceCanvas/PauseMenu`. The pause menu has no
+  nested Canvas or CanvasGroup; its activated `Panel` is a direct child under
+  `PauseMenu`. The owning `ScreenSpaceCanvas` is serialized with zero scale and
+  a zero-sized RectTransform because screen-space mode supplies its dimensions
+  implicitly. Converting it without assigning an explicit world-space size can
+  collapse the visual plane on the next layout pass even while the Canvas and
+  pause state remain active.
 
 ### Next session: high-priority input correction
 
@@ -324,16 +689,20 @@ menus during this run:
 
 1. Loading transition: headset remains black instead of exposing unfinished
    geometry.
-2. Helicopter: initial seated direction and laptop distance are plausible;
-   right-stick turning does nothing.
-3. Helicopter tumble: headset follows the authored crash rotation continuously.
-4. Crash outcome: view remains attached through the RNG branch.
-5. Boot/attacker: badge, attacker, and kick action render in first person;
-   subtitles remain visible.
-6. Main gameplay handoff: camera ownership log changes to
+2. Shared helicopter establishment: initial window/mountain view is correctly
+   aligned and right-stick turning does nothing.
+3. Pre-laptop branch cue: identify raft versus non-raft and capture the selected
+   camera before, during, and after the authored look movement.
+4. Laptop: distance and direction are plausible and the branch-specific camera
+   identity/basis is recorded.
+5. Helicopter tumble: headset follows the authored crash rotation continuously.
+6. Crash outcome: view remains attached through the identified RNG branch.
+7. Boot/attacker: badge, attacker, and kick action render in first person where
+   the branch includes that sequence; subtitles remain visible.
+8. Main gameplay handoff: camera ownership log changes to
    `interactiveGameplay=True`, and normal turning becomes available only then.
 
-## Next Milestone: Functional Game UI
+## Downstream Milestone: Functional Game UI
 
 Start only after the camera foundation has passed or remaining camera failures
 are isolated and non-blocking.
@@ -409,6 +778,11 @@ This is explicitly deferred.
 
 ### Build
 
+Staging and deployment are separate phases. Codex may edit and rebuild the
+staged DLL while the game is running or while an installed build is being
+tested. A staged build cannot affect the running game. Only the user copies a
+staged DLL into the installed game directory.
+
 The normal handoff build is Debug:
 
 ```powershell
@@ -425,7 +799,7 @@ Expected handoff path:
 
 ### Before deployment
 
-1. Confirm the game is closed.
+1. End the current test and confirm the game is closed.
 2. Hash the staged DLL.
 3. Hash the currently installed DLL.
 4. State exactly which file will be replaced.
@@ -436,8 +810,8 @@ Expected handoff path:
 1. Hash the installed DLL and confirm it matches the staged DLL.
 2. Record that hash under the active milestone.
 3. Test only the agreed checklist.
-4. Do not produce another DLL while that build is still being tested unless the
-   user explicitly ends the test.
+4. Further work may be built to staging during the test, but must not be
+   presented as installed or silently substituted for the build under test.
 
 ## Inspection Resources
 
@@ -456,6 +830,18 @@ Expected handoff path:
   `D:\SonsVR-Research\CurrentDump\ISIL\IsilDump`
 - Current VRPlayerControl ISIL:
   `D:\SonsVR-Research\CurrentDump\ISIL\IsilDump\Sons\TheForest\VR\VRPlayerControl.txt`
+
+### Current AssetRipper export
+
+- Root:
+  `D:\SonsVR-Research\AssetRipperExport\ExportedProject`
+- Export completed successfully with 59,417 of 59,417 assets.
+- Native pause hierarchy:
+  `Assets\Sons\Scenes\SonsMain.unity`
+- Opening branch prefabs:
+  `Assets\GameObject\HelicopterOceanCrashCutscene.prefab`,
+  `HelicopterTreeCrashCutscene.prefab`, and
+  `HelicopterSnowCrashCutscene.prefab`
 
 ### Historical dump
 
@@ -484,6 +870,164 @@ Items remain here until the active milestone is complete.
 - Packaging, installer, release notes, and public distribution.
 
 ## Decision Log
+
+### 2026-08-09
+
+- Audited the local Qwen/Open WebUI research infrastructure. The pre-existing
+  `D:\SonsVR-Research\Agent\Tools\ResearchServer` was only partially
+  implemented: it exposed three filesystem HTTP endpoints, was not running,
+  and had no Open WebUI tool-server connection or container mount. Open WebUI's
+  local tool and function tables were empty; `kb_exec` remained enabled as a
+  separate built-in workflow.
+- Installed ResearchServer `1.0.0` as a bearer-authenticated, read-only service
+  on host port `8766`, registered the per-user `SonsVR Research Server` logon
+  task, and connected it to Open WebUI as `server:sonsvr-research`. Bound that
+  server as a default feature of the existing `SonsVR Research Assistant`
+  (`qwen3.6:27b`) without changing or removing `kb_exec` or the existing Unity
+  MCP connection.
+- The controlled research surface now provides bounded filesystem
+  list/search/read/stat/SHA-256, structured read-only PowerShell, single-type
+  ILSpyCmd inspection, read-only SQLite queries, read-only Git inspection, and
+  log search/tail/window operations. It uses `research-paths.json`; the real
+  game root is not generally allowed and only its `MelonLoader\Logs` subtree
+  is exposed. Server implementation/config paths are explicitly denied.
+- End-to-end Open WebUI verification passed: Qwen generated a native
+  `research_fs_list` call for `D:\SonsVR-OpenXR-Descriptor-Test`, Open WebUI's
+  tool-server executor returned 14 real top-level entries, and Qwen reported
+  observed names including `Plugins`, `SonsOfTheForest_Data`,
+  `GameAssembly.dll`, and the descriptor logs without using `kb_exec`.
+  Positive checks also passed for PowerShell, ILSpyCmd, SQLite, Git, hashing,
+  and all three log operations; attempts to list the installed game root and
+  issue a SQLite write were rejected. The temporary API credential used for
+  automated verification was removed and API keys were returned to disabled.
+- No SonsVR source, staged DLL, installed game file, or production renderer was
+  changed or deployed during this infrastructure work.
+
+- Active milestone changed from `Stable Camera and UI Foundation` to
+  `Renderer Architecture Evaluation and Decision`. The camera/UI work remains
+  preserved below as a paused milestone and regression boundary rather than
+  being discarded.
+- The immediate strategic question is whether the inherited manual
+  dual-eye/OpenVR renderer should be retained, refactored, partially replaced,
+  prototyped against a Unity XR/OpenXR-style path, or migrated. Current
+  renderer-specific defects are evidence for that decision rather than the
+  default next implementation queue.
+- The Forest VR research is retained as architectural reference for
+  player-space/recenter, UI routing, input bridging, and held-item ownership;
+  renderer equivalence with current SonsVR is explicitly unproven.
+- The staged ocean Custom Pass correction in Debug build `6A8B9C24` remains
+  untested and must not be deployed automatically while the renderer direction
+  is under review.
+
+- Staged Debug build `6A8B9C24` with `DeployToGame=false`. The installed DLL
+  remained `7C8BDC6B`; no deployment operation occurred.
+- Narrow VR-eye presentation parity inspection found that HDRP additional
+  camera data is copied symmetrically to both eyes only when `UsedCamera`
+  changes. That timing is a plausible stale-state gap, but current source does
+  not prove the ocean effect mutates that component. The concrete underwater
+  path instead changes shared `CustomPassVolume` targeting: it opened every
+  active controller's targeted pass to all cameras and restored it only at
+  title or interactive gameplay. Scope the change to passes whose original
+  target is the current authored camera, restore them on every camera handoff,
+  and rescan immediately for the newly selected camera. This preserves both-eye
+  underwater execution while preventing a branch-local pass from remaining
+  eligible after the ocean-camera handoff.
+
+### 2026-08-07
+
+- Staged `7C8BDC6B` narrows the authored compositor-black activation boundary.
+  A saturated `FadeToBlack` while the selected camera remains under a tree,
+  ocean, or snow crash branch is ignored. Once that branch hands off and its
+  native fade-from-black begins, the existing terminal-knockout latch is armed
+  for the later reconverged boot transition. The MainCameraFP no-reset path,
+  post-boot scripted-opening orientation path, loading blackout, and release
+  behavior remain unchanged. This build is staged only and has not been
+  deployed.
+
+### 2026-08-04
+
+- Added a reproducible AssetRipper SQLite full-text catalog builder and query helper under `Tools/`. A compact research copy now lives at `D:\SonsVR-Research\AssetRipperResearchSlim`: it preserves scenes, prefabs, materials, controllers, shaders, metadata, and text/configuration assets (1.84 GiB), with its searchable catalog at `asset-catalog.sqlite`. The original export's texture and audio-bank payloads were removed after the slim copy was verified, reclaiming 21.13 GiB. The original export retains animation files for authored opening/timeline investigation; those large payloads are intentionally not duplicated in the compact copy.
+
+### 2026-08-03
+
+- Build `3F739456` passed the New Game loading transition. The user confirmed
+  the live animated Sons loader remained fully visible, the loading-only black
+  surround covered the rest of the headset view, and the transition entered
+  the helicopter without exposing gray or unfinished world rendering. Preserve
+  this compositor-black, live opaque panel, and loading-backdrop path unchanged
+  during later opening-camera work.
+- Build `BA9158A6` kept the Sons loader fully opaque and active throughout,
+  confirming the live material correction. The user still saw gray around the
+  loader rectangle. The remaining leak is spatial rather than alpha-related:
+  the panel does not cover the headset FOV. Add a loading-only opaque black
+  backdrop behind the panel; do not change its live capture.
+- The user clarified that the desktop loader continues animating while only
+  its VR copy becomes translucent. A frozen frame would not satisfy the
+  requirement. The likely defect is capture alpha being blended by the VR
+  panel's shader fallback. Keep the capture live, prefer `HDRP/Unlit`, bind all
+  known HDRP/built-in texture properties, and force opaque surface, blend,
+  render-tag, queue, color-alpha, alpha-test, and depth-write settings.
+- Build `6B979144` passed the safety requirement: the user saw the Sons loader,
+  then solid black, then helicopter, with no gray. Live probe evidence showed
+  the fade state at mean luminance 108-129 with only 3-9% dark pixels. The user
+  prefers the desktop loader throughout. Cache the prior opaque capture and
+  freeze that presentation through the black gap while retaining dedicated
+  black as the fail-safe.
+- Build `78F4924A` produced zero visible change. Its log shows blackout began
+  about 40 seconds before opening-camera adoption, proving the title capture
+  becomes translucent during that pre-adoption interval. Scene ownership
+  cannot delimit the fade. Use the already-bounded eye probe throughout
+  blackout and stop pass-through when the captured frame ceases to be
+  predominantly dark/opaque.
+- Build `D45F2201` restored the Sons loading presentation but passed it through
+  too long: the capture panel remained active because Unity's active scene was
+  still `SonsTitleScene`, then faded mostly transparent over the unfinished
+  gray world. End pass-through when VRPlayer ownership changes from
+  `SonsTitleScene` to the `BlankScene` opening camera, regardless of the active
+  scene or panel object's lingering active state.
+- Build `A428795D` eliminated the gray interval and released directly into the
+  helicopter after two verified content frames. It was only a partial pass
+  because dedicated black also hid the mirrored Sons loading presentation.
+  Preserve that existing title-capture panel while visible, then use dedicated
+  black only for the gap between that panel and verified scene content.
+- Build `6759DB6D` was rejected live. At the user's gray signal the opening
+  camera was already moving quickly and the blackout state had released; the
+  helicopter appeared roughly ten seconds later. Camera motion is therefore
+  not readiness. Blackout must be independent of eye rendering so hidden eye
+  content can be measured directly while OpenVR continues receiving black.
+- Build `CD6D9EF8` was rejected with no visible improvement. Its log proves
+  the two-eye readiness gate completed, while live inspection proves the
+  adopted camera was an active `MainCameraCustcene` in `BlankScene` whose
+  clear mode remained `Skybox` with a blue-gray background. The same camera
+  later moved hundreds of metres once the helicopter became visible. Opening
+  release must therefore wait for authored camera motion, not merely a valid
+  rendered frame.
+- Live run at 16:12:39 enabled the VR loading blackout, discovered the opening
+  `MainCameraCustcene` at 16:13:20, and disabled blackout before the adopted
+  camera had completed a VR eye frame. The user saw bright gray before the
+  helicopter image. Release is now gated on a completed black submit followed
+  by a successful two-eye submit from the adopted camera; fixed delays and all
+  orientation branches remain untouched.
+- The tree-only local-Y camera-basis experiment was rejected: the user
+  reported that it flipped the rope-cutting/tree scene completely backward.
+- The staged pause-only correction `FE96E1F9` replaces the failed shared-canvas
+  conversion with a dedicated runtime Canvas; camera work is intentionally not
+  part of this test.
+- Live run at 15:46:13 selected the tree branch camera `MainCameraCustcene`
+  instance `-333176` under `HelicopterTreeCrashCutscene(Clone)`, and the user
+  reported the VR view was off. This reproduces the previously isolated
+  tree-branch camera-basis defect; it is not evidence that the ocean branch is
+  being forced.
+- The same run logged a `NullReferenceException` at 15:44:30 in
+  `VRPlayer.UpdateCameraOwnershipState()` while the opening camera was being
+  established. The exception occurred before the subsequent opening-camera
+  handoff and is a separate candidate for stale-view behavior during loading.
+
+- The completed current-build AssetRipper export disproved the nested-pause-
+  canvas hypothesis. The activated pause `Panel` is under the same root Canvas,
+  while that root's serialized RectTransform has no explicit dimensions.
+  Preserve the resolved screen size during world-space conversion rather than
+  moving a different menu object or touching the camera path.
 
 ### 2026-08-02
 

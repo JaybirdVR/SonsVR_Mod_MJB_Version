@@ -2,6 +2,7 @@
 using Valve.VR;
 using MelonLoader;
 using System.Runtime.InteropServices;
+using System.Text;
 using UnityEngine;
 
 namespace SonsVRMod
@@ -26,6 +27,9 @@ namespace SonsVRMod
         // Velocity tracking buffers for smooth hand velocity estimation
         private static readonly Dictionary<string, Vector3> _prevPositions = new Dictionary<string, Vector3>();
         private static readonly Dictionary<string, Vector3> _velocities = new Dictionary<string, Vector3>();
+        private static bool _pointerTipResolved;
+        private static bool _pointerTipAvailable;
+        private static Pose _rightPointerTipLocalPose;
 
         /// <summary>
         /// Initializes OpenVR input by registering all required action handles from the "/actions/default" set.
@@ -237,6 +241,83 @@ namespace SonsVRMod
             // controller ray that pointed sharply downward.
             _rPose.rotation = m.GetRotation();
             return _rPose;
+        }
+
+        public static Pose GetRightPointerPose()
+        {
+            Pose rawPose = GetPose("PoseRight");
+            if (rawPose.position.sqrMagnitude < 0.000001f &&
+                rawPose.rotation == Quaternion.identity)
+                return rawPose;
+
+            ResolveRightPointerTip();
+            if (!_pointerTipAvailable)
+                return rawPose;
+
+            Pose pointerPose = new Pose();
+            pointerPose.position =
+                rawPose.position +
+                rawPose.rotation * _rightPointerTipLocalPose.position;
+            pointerPose.rotation =
+                rawPose.rotation * _rightPointerTipLocalPose.rotation;
+            return pointerPose;
+        }
+
+        private static void ResolveRightPointerTip()
+        {
+            if (_pointerTipResolved)
+                return;
+
+            _pointerTipResolved = true;
+            if (OpenVR.System == null || OpenVR.Input == null ||
+                OpenVR.RenderModels == null)
+                return;
+
+            uint deviceIndex = OpenVR.System.GetTrackedDeviceIndexForControllerRole(
+                ETrackedControllerRole.RightHand);
+            if (deviceIndex == OpenVR.k_unTrackedDeviceIndexInvalid)
+                return;
+
+            ETrackedPropertyError propertyError = ETrackedPropertyError.TrackedProp_Success;
+            StringBuilder renderModelName = new StringBuilder(256);
+            OpenVR.System.GetStringTrackedDeviceProperty(
+                deviceIndex,
+                ETrackedDeviceProperty.Prop_RenderModelName_String,
+                renderModelName,
+                256,
+                ref propertyError);
+            if (propertyError != ETrackedPropertyError.TrackedProp_Success ||
+                renderModelName.Length == 0)
+                return;
+
+            ulong rightHandPath = 0;
+            if (OpenVR.Input.GetInputSourceHandle(
+                    "/user/hand/right",
+                    ref rightHandPath) != EVRInputError.None)
+                return;
+
+            RenderModel_ControllerMode_State_t modeState =
+                new RenderModel_ControllerMode_State_t();
+            RenderModel_ComponentState_t componentState =
+                new RenderModel_ComponentState_t();
+            if (!OpenVR.RenderModels.GetComponentStateForDevicePath(
+                    renderModelName.ToString(),
+                    "tip",
+                    rightHandPath,
+                    ref modeState,
+                    ref componentState))
+                return;
+
+            HmdMatrix34_t tipMatrix =
+                componentState.mTrackingToComponentLocal;
+            _rightPointerTipLocalPose = new Pose();
+            _rightPointerTipLocalPose.position =
+                new Vector3(tipMatrix.m3, tipMatrix.m7, -tipMatrix.m11);
+            _rightPointerTipLocalPose.rotation = tipMatrix.GetRotation();
+            _pointerTipAvailable = true;
+            MelonLogger.Msg(
+                $"[NativeVR] Right pointer uses render-model tip component " +
+                $"'{renderModelName}'.");
         }
 
         // --- HAND VELOCITY ESTIMATION ---

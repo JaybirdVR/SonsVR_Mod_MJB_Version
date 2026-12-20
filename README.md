@@ -193,15 +193,21 @@ file manually so MelonLoader does not overwrite your changes.
 
 ## 🙌 Credits
 
-- **Mod Author**: Antonio Mauriello (`Anthony`)
+- **Original Mod Author**: Antonio Mauriello (`Anthony`)
+- **Fork Maintainer**: [JaybirdVR](https://github.com/JaybirdVR)
+- **Current Fork**:
+  [JaybirdVR/SonsVR_Mod_MJB_Version](https://github.com/JaybirdVR/SonsVR_Mod_MJB_Version)
 - **Based on**: MelonLoader, Il2CppInterop, SteamVR Unity Plugin
-- **Special Thanks**: MelonLoader & Sons of the Forest modding communities
+- **Special Thanks**: MelonLoader, UnityExplorer, and the
+  *Sons of the Forest* modding communities
 
 ---
 
 ## 📜 License
 
 Copyright (C) 2025 Antonio Mauriello
+
+Modifications Copyright (C) 2026 JaybirdVR
 
 This program is free software: you can redistribute it and/or modify  
 it under the terms of the **GNU General Public License as published by**  
